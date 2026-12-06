@@ -1,0 +1,14 @@
+{
+  "name": "opencode-openai",
+  "version": "1.3.0",
+  "private": true,
+  "type": "module",
+  "description": "OpenAI-compatible local API bridge for OpenCode Go and free models",
+  "scripts": {
+    "start": "bun run opencode.ts",
+    "dev": "bun run opencode.ts --log-level debug"
+  },
+  "engines": {
+    "bun": ">=1.1.0"
+  }
+}
