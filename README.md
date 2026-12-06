@@ -6,7 +6,7 @@ An **OpenAI-compatible API** bridge for **OpenCode Go** and **OpenCode Zen** (in
 
 ## Features
 
-- `GET /v1/models`, `GET /v1/models/{id}` — merged Go and Zen catalog
+- `GET /v1/models`, `GET /v1/models/{id}` — Go and Zen catalog with `go/<id>` / `zen/<id>` IDs
 - `POST /v1/chat/completions` — streaming SSE, tools/function calling, vision, audio/video/PDF input, reasoning, structured output, logprobs, `n`, `stop`, `seed`, ...
 - `POST /v1/responses` — Responses API, including streaming
 - `POST /v1/embeddings`
@@ -192,7 +192,7 @@ When disabled, `/v1/models` only contains Go models; the `zen/<id>` prefix retur
 |---|---|---|
 | GET | `/health` | Server + auth status (does not expose email/account) |
 | GET | `/` | Server information |
-| GET | `/v1/models` | Merged model list (Go + Zen); cached for 5 minutes |
+| GET | `/v1/models` | Every gateway model as `go/<id>` or `zen/<id>`; cached for 5 minutes |
 | GET | `/v1/models/{id}` | One model; supports `go/...`, `zen/...`, case-insensitive |
 | POST | `/v1/chat/completions` | Chat Completions, streaming/tools/vision |
 | POST | `/v1/responses` | Responses API |
@@ -217,7 +217,8 @@ opencode-go/glm-5.4     # legacy form, equivalent to go/glm-5.4
 Rules:
 
 - Unprefixed ID: if both Go and Zen expose it, **Go wins**; if only Zen exposes it, it routes to Zen.
-- `/v1/models` returns the merged list with each ID appearing once. A Zen model that shares an ID with Go is still reachable via `zen/<id>`.
+- `/v1/models` returns every gateway model as `go/<id>` or `zen/<id>`, including IDs that exist on both gateways. Unprefixed IDs are still accepted by the API and use the automatic route.
+- A Zen model that shares an ID with Go is directly reachable via `zen/<id>`.
 - The Zen gateway is loaded **in full**, not just free models. Paid Zen models require a Zen balance; the Go OAuth token may not have access.
 - Free quota is tracked only when the route is Zen and the model's input price is `0` — regardless of whether the ID has a `-free` suffix.
 - `--free-models off` disables the entire Zen gateway, including `zen/<id>`.

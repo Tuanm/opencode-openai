@@ -65,7 +65,7 @@ import {
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
-const VERSION = "1.3.0";
+const VERSION = "1.3.1";
 const DEFAULT_UPSTREAM_GO = "https://opencode.ai/inference/go/openai/v1";
 const DEFAULT_UPSTREAM_ZEN = "https://opencode.ai/inference/openai/v1";
 const DEFAULT_CONSOLE = "https://opencode.ai/console";
@@ -396,6 +396,7 @@ Model IDs (case-insensitive):
   <id>                    Automatic route (Go first, then Zen)
   go/<id>                 Force the Go gateway
   zen/<id>                Force the Zen gateway (free or paid)
+                          /v1/models lists models in go/<id> and zen/<id> form
 
 Usage:
   bun run opencode.ts [options]
@@ -1053,7 +1054,13 @@ class Upstream {
 
   async getModels(force = false): Promise<ModelsResponse> {
     const catalog = await this.getCatalog(force);
-    return { object: "list", data: catalog.models };
+    const data: ModelInfo[] = [];
+    for (const route of ["go", "zen"] as const) {
+      for (const model of catalog.byRoute[route].values()) {
+        data.push({ ...model, id: `${route}/${model.id}` });
+      }
+    }
+    return { object: "list", data };
   }
 
   private getCatalog(force = false): Promise<ModelCatalog> {
@@ -1935,7 +1942,11 @@ async function modelsResponse(req: Request, ctx: ServerContext): Promise<Respons
   const models = await ctx.upstream.getModels();
   let data = models.data;
   if (ctx.cfg.modelAllowList) {
-    data = data.filter((m) => ctx.cfg.modelAllowList!.has(m.id.toLowerCase()));
+    data = data.filter((m) => {
+      const slash = m.id.indexOf("/");
+      const base = slash >= 0 ? m.id.slice(slash + 1) : m.id;
+      return ctx.cfg.modelAllowList!.has(base.toLowerCase());
+    });
   }
   const headers = baseHeaders(req, ctx.cfg);
   headers.set("content-type", "application/json; charset=utf-8");
@@ -1956,10 +1967,11 @@ async function modelByIdResponse(req: Request, ctx: ServerContext, rawId: string
   if (!model) {
     return jsonError(404, `Model \`${id}\` not found.`, "invalid_request_error", "model_not_found", "model");
   }
+  const outbound = ref.route ? { ...model, id: `${ref.route}/${model.id}` } : model;
   const headers = baseHeaders(req, ctx.cfg);
   headers.set("content-type", "application/json; charset=utf-8");
   headers.set("cache-control", "private, max-age=300");
-  return new Response(JSON.stringify(model), { status: 200, headers });
+  return new Response(JSON.stringify(outbound), { status: 200, headers });
 }
 
 async function proxyRequest(req: Request, url: URL, ctx: ServerContext, requestId: string): Promise<Response> {
