@@ -65,7 +65,7 @@ import {
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
-const VERSION = "1.3.1";
+const VERSION = "1.3.2";
 const DEFAULT_UPSTREAM_GO = "https://opencode.ai/inference/go/openai/v1";
 const DEFAULT_UPSTREAM_ZEN = "https://opencode.ai/inference/openai/v1";
 const DEFAULT_CONSOLE = "https://opencode.ai/console";
@@ -582,8 +582,11 @@ interface ModelRef {
 function parseModelRef(model: string): ModelRef {
   const trimmed = model.trim();
   const match = /^(?:(?:opencode-)?(go|zen))\/(.+)$/i.exec(trimmed);
-  if (!match) return { id: trimmed };
-  return { id: match[2].trim(), route: match[1].toLowerCase() as UpstreamRoute };
+  const rawId = match ? match[2].trim() : trimmed;
+  // Tuan and some other harnesses append a context hint such as [1m] or
+  // [512k] to the model name. It is not part of the upstream model ID.
+  const id = rawId.replace(/\[[^\]]+\]$/, "").trim();
+  return { id, route: match ? (match[1].toLowerCase() as UpstreamRoute) : undefined };
 }
 
 function lookupModelMap(map: Record<string, string>, id: string): string | undefined {

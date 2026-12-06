@@ -221,6 +221,7 @@ Rules:
 - A Zen model that shares an ID with Go is directly reachable via `zen/<id>`.
 - The Zen gateway is loaded **in full**, not just free models. Paid Zen models require a Zen balance; the Go OAuth token may not have access.
 - Free quota is tracked only when the route is Zen and the model's input price is `0` — regardless of whether the ID has a `-free` suffix.
+- Context hints appended by harnesses (`[1m]`, `[512k]`, ...) are ignored, so `go/deepseek-v4.1-flash[1m]` resolves to `go/deepseek-v4.1-flash`.
 - `--free-models off` disables the entire Zen gateway, including `zen/<id>`.
 
 You can map aliases before routing:
