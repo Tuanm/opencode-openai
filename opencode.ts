@@ -2,43 +2,35 @@
 /**
  * opencode-openai
  * ----------------
- * Expose OpenCode Go and OpenCode Zen as an OpenAI-compatible API.
+ * Expose OpenCode's free models as an OpenAI- and Anthropic-compatible API.
  *
- * Highlights:
- *  - Reads the OAuth credential that OpenCode stores in its own data directory
- *    (`opencode.db` on v2, `auth.json` on older installs).
- *  - Refreshes the OAuth token automatically and persists the rotated token
- *    back to a private sidecar file (and, conditionally, to OpenCode's DB).
- *  - Loads both gateways and routes each model by ID, or explicitly with the
- *    `go/<model>` / `zen/<model>` prefix (case-insensitive provider and model):
- *      * Go models   -> https://opencode.ai/inference/go/openai/v1
- *      * Zen models  -> https://opencode.ai/inference/openai/v1
- *    Unprefixed IDs keep the automatic route (Go first when both expose the
- *    same ID). Free models are the ones with a zero input price; not every
- *    free model has a `-free` suffix (`big-pickle`, `beam-contributor`).
- *    Free Zen models have their own daily request cap, measured per IP.
- *  - Proxies every `/v1/*` endpoint (chat, responses, embeddings, decisions,
- *    streaming, tools, vision). Unknown future OpenAI endpoints pass through.
- *  - Adds the `x-opencode-session` header the Go gateway requires, deriving a
- *    stable conversation id from common harness headers / prompt cache keys.
- *  - Localhost-first security: client bearer auth when exposed remotely,
- *    CORS off by default, rate limiting, body limits, timeouts, no prompt logs.
+ * Free models are the `opencode` chat models with a zero price. They need no
+ * credential and no sign-in: the upstream gateway counts them against a daily
+ * allowance keyed by the caller's network (see `/v1/free-usage`). This bridge
+ * only serves those models, so it never reads OpenCode's credential store.
  *
- * Usage:
- *   bun run opencode.ts
- *   bun run opencode.ts --port 8787 --api-key "sk-local-..."
+ * Endpoints (also available without the `/v1` prefix):
+ *   GET  /v1/models                  free model list (bare IDs)
+ *   POST /v1/chat/completions        OpenAI Chat Completions
+ *   POST /v1/responses               OpenAI Responses
+ *   POST /v1/messages                Anthropic Messages
+ *   GET  /v1/free-usage              local view of the daily free allowance
+ *   GET  /health                     liveness and configuration
+ *
+ * Upstream: https://opencode.ai/inference
+ *   OpenAI    -> /openai/v1/chat/completions and /openai/v1/responses
+ *   Anthropic -> /anthropic/v1/messages
+ *
+ * A model name may carry a harness context hint (`[1m]`, `[512k]`); it is
+ * stripped before the request goes upstream. IDs are matched
+ * case-insensitively.
  *
  * Environment:
  *   OPENCODE_OPENAI_API_KEY       Client-side bearer key (required for non-loopback)
- *   OPENCODE_API_KEY              Optional upstream API key (otherwise uses OAuth)
- *   OPENCODE_DATA_DIR             Override OpenCode data dir
- *   OPENCODE_DB                   Override path to opencode.db
  *   OPENCODE_OPENAI_PORT          Listen port (default 8787)
  *   OPENCODE_OPENAI_HOST          Listen host (default 127.0.0.1)
- *   OPENCODE_OPENAI_UPSTREAM      Override Go OpenAI base URL
- *   OPENCODE_OPENAI_ZEN_UPSTREAM  Override Zen OpenAI base URL
- *   OPENCODE_OPENAI_FREE_MODELS   "0" to disable the Zen gateway (default: on)
- *   OPENCODE_OPENAI_FREE_DAILY_LIMIT  Optional local hard cap for free requests/day (0 = off)
+ *   OPENCODE_OPENAI_UPSTREAM      Override the upstream root (default https://opencode.ai/inference)
+ *   OPENCODE_OPENAI_FREE_DAILY_LIMIT  Optional local hard cap for requests/day (0 = off)
  *   OPENCODE_OPENAI_FREE_QUOTA_FILE   Local free-quota tracker file
  *   OPENCODE_OPENAI_CORS          Comma-separated origins, or "*" (default: off)
  *   OPENCODE_OPENAI_RATE_LIMIT    Requests/minute per client (0 = disabled, default 300)
@@ -46,33 +38,20 @@
  *   OPENCODE_OPENAI_TIMEOUT_SEC   Non-streaming upstream timeout (default 600)
  *   OPENCODE_OPENAI_STREAM_TIMEOUT_SEC  Streaming timeout (default 3600)
  *   OPENCODE_OPENAI_MODELS        Comma-separated model allow-list
- *   OPENCODE_OPENAI_MODEL_MAP     JSON map of aliases, e.g. '{"gpt-4o":"glm-5.4"}'
+ *   OPENCODE_OPENAI_MODEL_MAP     JSON map of aliases, e.g. '{"gpt-4o":"big-pickle"}'
  *   OPENCODE_OPENAI_TRUST_PROXY   "1" to trust X-Forwarded-For
  *   OPENCODE_OPENAI_LOG_LEVEL     debug | info | warn | error | silent
  */
 
-import { Database } from "bun:sqlite";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
-import {
-  chmodSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
-const VERSION = "1.3.2";
-const DEFAULT_UPSTREAM_GO = "https://opencode.ai/inference/go/openai/v1";
-const DEFAULT_UPSTREAM_ZEN = "https://opencode.ai/inference/openai/v1";
-const DEFAULT_CONSOLE = "https://opencode.ai/console";
-const OAUTH_CLIENT_ID = "opencode-cli";
+const VERSION = "2.0.0";
+const DEFAULT_UPSTREAM = "https://opencode.ai/inference";
 const USER_AGENT = `opencode-openai/${VERSION} (+https://github.com/Tuanm/opencode-openai)`;
 const MODELS_TTL_MS = 5 * 60_000;
-const TOKEN_SKEW_MS = 60_000;
 
 // ---------------------------------------------------------------------------
 // Types
@@ -83,18 +62,10 @@ type LogLevel = "debug" | "info" | "warn" | "error" | "silent";
 interface Config {
   hostname: string;
   port: number;
-  upstreamOpenAI: string;
-  upstreamGo: string;
-  upstreamZen: string;
-  upstreamZenRoot: string;
-  freeModels: boolean;
+  upstream: string;
   freeDailyLimit: number;
   freeQuotaPath: string;
-  dataDir: string;
-  dbPath: string;
-  sidecarPath: string;
   clientApiKey?: string;
-  upstreamApiKey?: string;
   cors: string[];
   rateLimit: number;
   maxBodyBytes: number;
@@ -106,29 +77,6 @@ interface Config {
   trustProxy: boolean;
   insecure: boolean;
   help: boolean;
-}
-
-interface OAuthCredential {
-  type: "oauth";
-  methodID?: string;
-  access: string;
-  refresh?: string;
-  expires?: number;
-  metadata?: Record<string, unknown>;
-}
-
-interface KeyCredential {
-  type: "key";
-  key: string;
-}
-
-type Credential = OAuthCredential | KeyCredential;
-
-interface AuthState {
-  credential: Credential;
-  source: "env" | "db" | "auth.json" | "sidecar";
-  rowId?: string;
-  loadedAt: number;
 }
 
 interface ModelInfo {
@@ -175,12 +123,6 @@ class HttpError extends Error {
   }
 }
 
-class AuthError extends HttpError {
-  constructor(message: string, status = 503, code = "auth_unavailable") {
-    super(status, message, "authentication_error", code);
-  }
-}
-
 // ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
@@ -200,9 +142,8 @@ function isLoopback(host: string): boolean {
 }
 
 function defaultDataDir(): string {
-  if (process.env.OPENCODE_DATA_DIR) return expandHome(process.env.OPENCODE_DATA_DIR);
-  if (process.env.XDG_DATA_HOME) return join(expandHome(process.env.XDG_DATA_HOME), "opencode");
-  return join(homedir(), ".local", "share", "opencode");
+  if (process.env.XDG_DATA_HOME) return join(expandHome(process.env.XDG_DATA_HOME), "opencode-openai");
+  return join(homedir(), ".local", "share", "opencode-openai");
 }
 
 function parseIntEnv(name: string, fallback: number): number {
@@ -220,7 +161,7 @@ function stripEmpty(value: string | undefined): string | undefined {
 function parseBool(value: string | undefined, fallback: boolean): boolean {
   if (value == null) return fallback;
   const v = value.trim().toLowerCase();
-  if (v === "" ) return fallback;
+  if (v === "") return fallback;
   return !(v === "0" || v === "false" || v === "off" || v === "no" || v === "disabled");
 }
 
@@ -246,13 +187,7 @@ function parseArgs(argv: string[], cfg: Config): void {
         cfg.hostname = next();
         break;
       case "--upstream":
-        cfg.upstreamOpenAI = normalizeBase(next());
-        break;
-      case "--zen-upstream":
-        cfg.upstreamZen = normalizeBase(next());
-        break;
-      case "--free-models":
-        cfg.freeModels = parseBool(next(), true);
+        cfg.upstream = normalizeBase(next());
         break;
       case "--free-daily-limit":
         cfg.freeDailyLimit = Math.max(0, Number.parseInt(next(), 10) || 0);
@@ -260,17 +195,8 @@ function parseArgs(argv: string[], cfg: Config): void {
       case "--free-quota-file":
         cfg.freeQuotaPath = expandHome(next());
         break;
-      case "--data-dir":
-        cfg.dataDir = expandHome(next());
-        break;
-      case "--db":
-        cfg.dbPath = expandHome(next());
-        break;
       case "--api-key":
         cfg.clientApiKey = next();
-        break;
-      case "--upstream-key":
-        cfg.upstreamApiKey = next();
         break;
       case "--cors":
         cfg.cors = next().split(",").map((s) => s.trim()).filter(Boolean);
@@ -294,7 +220,7 @@ function parseArgs(argv: string[], cfg: Config): void {
         cfg.modelAllowList = new Set(
           next()
             .split(",")
-            .map((s) => parseModelRef(s).id.toLowerCase())
+            .map((s) => stripModelTag(s).toLowerCase())
             .filter(Boolean),
         );
         break;
@@ -322,24 +248,16 @@ function parseArgs(argv: string[], cfg: Config): void {
 }
 
 function parseConfig(argv: string[]): Config {
-  const dataDir = defaultDataDir();
   const cfg: Config = {
     hostname: stripEmpty(process.env.OPENCODE_OPENAI_HOST) ?? "127.0.0.1",
     port: parseIntEnv("OPENCODE_OPENAI_PORT", parseIntEnv("PORT", 8787)),
-    upstreamOpenAI: normalizeBase(process.env.OPENCODE_OPENAI_UPSTREAM ?? DEFAULT_UPSTREAM_GO),
-    upstreamGo: "",
-    upstreamZen: normalizeBase(process.env.OPENCODE_OPENAI_ZEN_UPSTREAM ?? DEFAULT_UPSTREAM_ZEN),
-    upstreamZenRoot: "",
-    freeModels: parseBool(process.env.OPENCODE_OPENAI_FREE_MODELS, true),
+    upstream: normalizeBase(process.env.OPENCODE_OPENAI_UPSTREAM ?? DEFAULT_UPSTREAM),
     freeDailyLimit: Math.max(0, parseIntEnv("OPENCODE_OPENAI_FREE_DAILY_LIMIT", 0)),
     freeQuotaPath: expandHome(
-      stripEmpty(process.env.OPENCODE_OPENAI_FREE_QUOTA_FILE) ?? join(dataDir, "openai-bridge-free-quota.json"),
+      stripEmpty(process.env.OPENCODE_OPENAI_FREE_QUOTA_FILE) ??
+        join(defaultDataDir(), "free-quota.json"),
     ),
-    dataDir,
-    dbPath: expandHome(process.env.OPENCODE_DB ?? join(dataDir, "opencode.db")),
-    sidecarPath: join(dataDir, "openai-bridge-auth.json"),
     clientApiKey: stripEmpty(process.env.OPENCODE_OPENAI_API_KEY),
-    upstreamApiKey: stripEmpty(process.env.OPENCODE_API_KEY ?? process.env.OPENCODE_GO_API_KEY),
     cors: (process.env.OPENCODE_OPENAI_CORS ?? "").split(",").map((s) => s.trim()).filter(Boolean),
     rateLimit: parseIntEnv("OPENCODE_OPENAI_RATE_LIMIT", 300),
     maxBodyBytes: parseIntEnv("OPENCODE_OPENAI_MAX_BODY_MB", 64) * 1024 * 1024,
@@ -355,7 +273,7 @@ function parseConfig(argv: string[]): Config {
   if (process.env.OPENCODE_OPENAI_MODELS) {
     cfg.modelAllowList = new Set(
       process.env.OPENCODE_OPENAI_MODELS.split(",")
-        .map((s) => parseModelRef(s).id.toLowerCase())
+        .map((s) => stripModelTag(s).toLowerCase())
         .filter(Boolean),
     );
   }
@@ -378,25 +296,22 @@ function parseConfig(argv: string[]): Config {
   }
   if (!Number.isFinite(cfg.rateLimit) || cfg.rateLimit < 0) cfg.rateLimit = 0;
   if (!Number.isFinite(cfg.maxBodyBytes) || cfg.maxBodyBytes < 1024) cfg.maxBodyBytes = 64 * 1024 * 1024;
-
-  // Derive the roots used for /v1/models and /v1/usage.
-  const goMatch = cfg.upstreamOpenAI.match(/^(.*)\/openai\/v1$/);
-  cfg.upstreamGo = goMatch ? goMatch[1] : "https://opencode.ai/inference/go";
-  const zenMatch = cfg.upstreamZen.match(/^(.*)\/openai\/v1$/);
-  cfg.upstreamZenRoot = zenMatch ? zenMatch[1] : "https://opencode.ai/inference";
   return cfg;
 }
 
 function printHelp(): void {
   console.error(`opencode-openai v${VERSION}
 
-Expose OpenCode Go and Zen as an OpenAI-compatible API.
+Serve OpenCode's free models as an OpenAI- and Anthropic-compatible API.
+No OpenCode login, credential or API key is read or required.
 
-Model IDs (case-insensitive):
-  <id>                    Automatic route (Go first, then Zen)
-  go/<id>                 Force the Go gateway
-  zen/<id>                Force the Zen gateway (free or paid)
-                          /v1/models lists models in go/<id> and zen/<id> form
+Endpoints (the /v1 prefix is optional):
+  GET  /v1/models                Free chat models (bare IDs)
+  POST /v1/chat/completions      OpenAI Chat Completions
+  POST /v1/responses             OpenAI Responses
+  POST /v1/messages              Anthropic Messages
+  GET  /v1/free-usage            Daily free allowance as this bridge sees it
+  GET  /health                   Liveness and configuration
 
 Usage:
   bun run opencode.ts [options]
@@ -405,13 +320,8 @@ Options:
   --port <n>              Listen port (default: 8787)
   --host <host>           Listen host (default: 127.0.0.1)
   --api-key <key>         Require this bearer token from clients
-  --upstream-key <key>    Use this OpenCode API key instead of stored OAuth
-  --data-dir <path>       OpenCode data directory
-  --db <path>             Path to opencode.db
-  --upstream <url>        Go OpenAI base URL
-  --zen-upstream <url>    Zen OpenAI base URL
-  --free-models <on|off>  Enable the Zen gateway (default: on)
-  --free-daily-limit <n>  Local hard cap for free requests/day (0 = off)
+  --upstream <url>        Upstream root (default: https://opencode.ai/inference)
+  --free-daily-limit <n>  Local hard cap for requests/day (0 = off)
   --free-quota-file <p>   Free-quota tracker file
   --cors <origins>        Comma-separated allowed origins, or "*"
   --rate-limit <n>        Requests/minute per client (0 disables)
@@ -429,7 +339,6 @@ Options:
 Examples:
   bun run opencode.ts
   OPENCODE_OPENAI_API_KEY="$(openssl rand -hex 32)" bun run opencode.ts --host 0.0.0.0
-  bun run opencode.ts --free-models off
 `);
 }
 
@@ -557,6 +466,7 @@ function deriveSessionId(req: Request, body: Record<string, unknown> | null, cli
       clientKey,
       user,
       contentToSeed(system?.content),
+      contentToSeed(body.system),
       contentToSeed(first?.content),
       contentToSeed(body.input),
     ].join("\u0000");
@@ -568,25 +478,24 @@ function deriveSessionId(req: Request, body: Record<string, unknown> | null, cli
   return `ses_${sha256(clientKey || "anonymous").slice(0, 40)}`;
 }
 
-interface ModelRef {
-  id: string;
-  route?: UpstreamRoute;
+// ---------------------------------------------------------------------------
+// Model IDs
+// ---------------------------------------------------------------------------
+
+/** Strip a harness context hint such as `[1m]` or `[512k]` from a model name. */
+function stripModelTag(model: string): string {
+  return model.trim().replace(/\[[^\]]+\]$/, "").trim();
 }
 
 /**
- * Accept `go/<id>`, `zen/<id>` (case-insensitive) and the legacy
- * `opencode-go/<id>` spelling. Without a prefix the route is inferred from the
- * model catalog. IDs are canonicalized case-insensitively later, against the
- * catalog, before the request goes upstream.
+ * Accept `/`-qualified spellings from older configs (`opencode/<id>`,
+ * `zen/<id>`, `go/<id>`) and reduce them to the bare model id. Routing no
+ * longer exists: every model is served by the free upstream.
  */
-function parseModelRef(model: string): ModelRef {
-  const trimmed = model.trim();
-  const match = /^(?:(?:opencode-)?(go|zen))\/(.+)$/i.exec(trimmed);
-  const rawId = match ? match[2].trim() : trimmed;
-  // Tuan and some other harnesses append a context hint such as [1m] or
-  // [512k] to the model name. It is not part of the upstream model ID.
-  const id = rawId.replace(/\[[^\]]+\]$/, "").trim();
-  return { id, route: match ? (match[1].toLowerCase() as UpstreamRoute) : undefined };
+function parseModelRef(model: string): string {
+  const trimmed = stripModelTag(model);
+  const match = /^(?:opencode|opencode-go|opencode-zen|go|zen)\/(.+)$/i.exec(trimmed);
+  return (match ? match[1] : trimmed).trim();
 }
 
 function lookupModelMap(map: Record<string, string>, id: string): string | undefined {
@@ -598,472 +507,85 @@ function lookupModelMap(map: Record<string, string>, id: string): string | undef
   return undefined;
 }
 
-function resolveModelRef(model: string, cfg: Config): ModelRef {
-  const first = parseModelRef(model);
-  const mapped = lookupModelMap(cfg.modelMap, first.id);
-  if (!mapped) return first;
-  const next = parseModelRef(mapped);
-  return { id: next.id, route: next.route ?? first.route };
-}
-
-// ---------------------------------------------------------------------------
-// Credentials
-// ---------------------------------------------------------------------------
-
-function normalizeExpires(value: unknown): number | undefined {
-  if (typeof value === "number" && Number.isFinite(value)) {
-    return value < 1e12 ? value * 1000 : value;
-  }
-  if (typeof value === "string") {
-    const n = Number(value);
-    if (Number.isFinite(n)) return n < 1e12 ? n * 1000 : n;
-    const parsed = Date.parse(value);
-    if (Number.isFinite(parsed)) return parsed;
-  }
-  return undefined;
-}
-
-function normalizeCredential(raw: unknown): Credential | null {
-  if (!raw || typeof raw !== "object") return null;
-  const obj = raw as Record<string, unknown>;
-  const access = typeof obj.access === "string" ? obj.access.trim() : "";
-  const refresh = typeof obj.refresh === "string" ? obj.refresh.trim() : "";
-  if (access) {
-    return {
-      type: "oauth",
-      methodID: typeof obj.methodID === "string" ? obj.methodID : undefined,
-      access,
-      refresh: refresh || undefined,
-      expires: normalizeExpires(obj.expires),
-      metadata:
-        obj.metadata && typeof obj.metadata === "object"
-          ? (obj.metadata as Record<string, unknown>)
-          : {},
-    };
-  }
-  for (const keyName of ["key", "apiKey", "token"]) {
-    const key = obj[keyName];
-    if (typeof key === "string" && key.trim()) return { type: "key", key: key.trim() };
-  }
-  return null;
-}
-
-function readDbCredential(dbPath: string): AuthState | null {
-  if (!existsSync(dbPath)) return null;
-  let db: Database | null = null;
-  try {
-    db = new Database(dbPath, { readonly: true });
-    db.exec("PRAGMA busy_timeout = 1500");
-    const row = db
-      .query(
-        `SELECT id, value FROM credential
-         WHERE integration_id IN ('opencode', 'opencode-go', 'opencode-zen')
-         ORDER BY (active = 1) DESC, time_updated DESC
-         LIMIT 1`,
-      )
-      .get() as { id?: string; value?: string } | null;
-    if (!row?.value) return null;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(row.value);
-    } catch {
-      return null;
-    }
-    const credential = normalizeCredential(parsed);
-    if (!credential) return null;
-    return { credential, source: "db", rowId: row.id, loadedAt: Date.now() };
-  } catch {
-    return null;
-  } finally {
-    try {
-      db?.close();
-    } catch {
-      /* ignore */
-    }
-  }
-}
-
-function legacyAuthPaths(dataDir: string): string[] {
-  const paths = [
-    join(dataDir, "auth.json"),
-    join(homedir(), ".config", "opencode", "auth.json"),
-  ];
-  if (process.env.XDG_CONFIG_HOME) {
-    paths.push(join(expandHome(process.env.XDG_CONFIG_HOME), "opencode", "auth.json"));
-  }
-  return [...new Set(paths)];
-}
-
-function readAuthJson(paths: string[], source: AuthState["source"] = "auth.json"): AuthState | null {
-  for (const path of paths) {
-    if (!existsSync(path)) continue;
-    try {
-      const raw = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
-      const candidates = ["opencode", "opencode-go", "opencode-zen"];
-      for (const key of candidates) {
-        const credential = normalizeCredential(raw[key]);
-        if (credential) return { credential, source, loadedAt: Date.now() };
-      }
-      const direct = normalizeCredential(raw);
-      if (direct) return { credential: direct, source, loadedAt: Date.now() };
-    } catch {
-      /* ignore malformed auth file */
-    }
-  }
-  return null;
-}
-
-function readSidecar(path: string): AuthState | null {
-  if (!existsSync(path)) return null;
-  try {
-    const stat = statSync(path);
-    if ((stat.mode & 0o077) !== 0) {
-      log("warn", "Auth sidecar has loose permissions", { path, mode: (stat.mode & 0o777).toString(8) });
-    }
-    const raw = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
-    const credential = normalizeCredential(raw.credential);
-    if (!credential) return null;
-    return { credential, source: "sidecar", loadedAt: Date.now() };
-  } catch {
-    return null;
-  }
-}
-
-function scoreAuth(state: AuthState): number {
-  const cred = state.credential;
-  if (cred.type === "key") return Number.MAX_SAFE_INTEGER;
-  return cred.expires ?? 0;
-}
-
-function consoleBase(metadata?: Record<string, unknown>): string {
-  const raw = typeof metadata?.server === "string" ? metadata.server.replace(/\/+$/, "") : "";
-  if (raw === "https://opencode.ai/console" || raw === DEFAULT_CONSOLE) return DEFAULT_CONSOLE;
-  if (raw === "https://console.opencode.ai") return DEFAULT_CONSOLE;
-  return DEFAULT_CONSOLE;
-}
-
-class AuthManager {
-  private state: AuthState | null = null;
-  private refreshPromise: Promise<AuthState> | null = null;
-  private lastLoad = 0;
-
-  constructor(private readonly cfg: Config) {}
-
-  async init(): Promise<AuthState | null> {
-    this.state = this.loadBest();
-    this.lastLoad = Date.now();
-    return this.state;
-  }
-
-  info(): Record<string, unknown> {
-    const state = this.state;
-    if (!state) return { configured: false };
-    const cred = state.credential;
-    const metadata = cred.type === "oauth" ? cred.metadata : undefined;
-    return {
-      configured: true,
-      kind: cred.type,
-      source: state.source,
-      expiresAt: cred.type === "oauth" && cred.expires ? new Date(cred.expires).toISOString() : null,
-      email: metadata?.email ?? null,
-      accountID: metadata?.accountID ?? null,
-      hasRefresh: cred.type === "oauth" ? Boolean(cred.refresh) : false,
-    };
-  }
-
-  private loadBest(): AuthState | null {
-    const candidates: AuthState[] = [];
-    if (this.cfg.upstreamApiKey) {
-      return {
-        credential: { type: "key", key: this.cfg.upstreamApiKey },
-        source: "env",
-        loadedAt: Date.now(),
-      };
-    }
-
-    const db = readDbCredential(this.cfg.dbPath);
-    if (db) candidates.push(db);
-
-    const legacy = readAuthJson(legacyAuthPaths(this.cfg.dataDir));
-    if (legacy) candidates.push(legacy);
-
-    const sidecar = readSidecar(this.cfg.sidecarPath);
-    if (sidecar) candidates.push(sidecar);
-
-    if (candidates.length === 0) return null;
-    candidates.sort((a, b) => scoreAuth(b) - scoreAuth(a));
-    return candidates[0];
-  }
-
-  private async reloadIfNewer(now: number): Promise<AuthState | null> {
-    if (Date.now() - this.lastLoad < 1000) return null;
-    this.lastLoad = Date.now();
-    const best = this.loadBest();
-    if (!best) return null;
-    const current = this.state;
-    if (!current) return best;
-    const currentExpiry = current.credential.type === "oauth" ? (current.credential.expires ?? 0) : Number.MAX_SAFE_INTEGER;
-    const bestExpiry = best.credential.type === "oauth" ? (best.credential.expires ?? 0) : Number.MAX_SAFE_INTEGER;
-    if (bestExpiry > currentExpiry || (best.credential.type === "oauth" && current.credential.type === "oauth" && best.credential.access !== current.credential.access && bestExpiry > now)) {
-      return best;
-    }
-    return null;
-  }
-
-  async getToken(forceRefresh = false): Promise<string> {
-    let state = this.state ?? (this.state = this.loadBest());
-    if (!state) {
-      throw new AuthError(
-        "No OpenCode credentials found. Run `opencode auth login`, or set OPENCODE_API_KEY.",
-        503,
-        "no_credentials",
-      );
-    }
-    if (state.credential.type === "key") return state.credential.key;
-
-    const now = Date.now();
-    if (!forceRefresh && state.credential.access && (state.credential.expires ?? 0) > now + TOKEN_SKEW_MS) {
-      return state.credential.access;
-    }
-
-    // OpenCode may have refreshed the credential while we were running.
-    const newer = await this.reloadIfNewer(now);
-    if (newer) {
-      this.state = newer;
-      state = newer;
-      if (state.credential.type === "oauth" && state.credential.access && (state.credential.expires ?? 0) > now + TOKEN_SKEW_MS) {
-        return state.credential.access;
-      }
-    }
-
-    const refreshed = await this.refresh(state);
-    if (refreshed.credential.type !== "oauth") throw new AuthError("Invalid credential state");
-    return refreshed.credential.access;
-  }
-
-  private refresh(state: AuthState): Promise<AuthState> {
-    if (this.refreshPromise) return this.refreshPromise;
-    this.refreshPromise = this.doRefresh(state).finally(() => {
-      this.refreshPromise = null;
-    });
-    return this.refreshPromise;
-  }
-
-  private async doRefresh(state: AuthState): Promise<AuthState> {
-    const cred = state.credential;
-    if (cred.type !== "oauth") return state;
-
-    const beforeAccess = cred.access;
-    const now = Date.now();
-    const observed = this.loadBest();
-    if (
-      observed &&
-      observed.credential.type === "oauth" &&
-      observed.credential.access !== beforeAccess &&
-      (observed.credential.expires ?? 0) > now + TOKEN_SKEW_MS
-    ) {
-      this.state = observed;
-      return observed;
-    }
-
-    if (!cred.refresh) {
-      throw new AuthError(
-        "OpenCode access token has expired and no refresh token is available. Run `opencode auth login` again.",
-        401,
-        "token_expired",
-      );
-    }
-
-    const url = `${consoleBase(cred.metadata)}/auth/device/token`;
-    let response: Response;
-    try {
-      response = await fetch(url, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          accept: "application/json",
-          "user-agent": USER_AGENT,
-        },
-        body: JSON.stringify({
-          grant_type: "refresh_token",
-          refresh_token: cred.refresh,
-          client_id: OAUTH_CLIENT_ID,
-        }),
-        signal: AbortSignal.timeout(20_000),
-      });
-    } catch (error) {
-      throw new AuthError(
-        `Could not reach the OpenCode token service: ${error instanceof Error ? error.message : String(error)}`,
-        502,
-        "refresh_failed",
-      );
-    }
-
-    const text = await response.text();
-    let data: Record<string, unknown> | null = null;
-    try {
-      data = JSON.parse(text) as Record<string, unknown>;
-    } catch {
-      data = null;
-    }
-
-    if (!response.ok) {
-      if (response.status === 400 && data?.error === "invalid_grant") {
-        const newer = this.loadBest();
-        if (
-          newer &&
-          newer.credential.type === "oauth" &&
-          newer.credential.access !== beforeAccess &&
-          (newer.credential.expires ?? 0) > Date.now()
-        ) {
-          this.state = newer;
-          return newer;
-        }
-        throw new AuthError(
-          "OpenCode refresh token is no longer valid. Run `opencode auth login` again.",
-          401,
-          "invalid_grant",
-        );
-      }
-      throw new AuthError(
-        `OpenCode token refresh failed (HTTP ${response.status}).`,
-        502,
-        "refresh_failed",
-      );
-    }
-
-    const accessToken = typeof data?.access_token === "string" ? data.access_token : "";
-    if (!accessToken) {
-      throw new AuthError("OpenCode token refresh returned no access token.", 502, "refresh_failed");
-    }
-
-    const expiresIn = Number(data?.expires_in);
-    const next: OAuthCredential = {
-      ...cred,
-      type: "oauth",
-      access: accessToken,
-      refresh:
-        typeof data?.refresh_token === "string" && data.refresh_token
-          ? data.refresh_token
-          : cred.refresh,
-      expires: Date.now() + (Number.isFinite(expiresIn) && expiresIn > 0 ? expiresIn : 3600) * 1000,
-      metadata: {
-        ...(cred.metadata ?? {}),
-        ...(typeof data?.org_id === "string" ? { orgID: data.org_id } : {}),
-      },
-    };
-
-    const nextState: AuthState = { ...state, credential: next, loadedAt: Date.now() };
-    this.state = nextState;
-    await this.persist(state, next);
-    log("info", "Refreshed OpenCode OAuth token", {
-      expiresAt: new Date(next.expires ?? 0).toISOString(),
-      source: state.source,
-    });
-    return nextState;
-  }
-
-  private async persist(previous: AuthState, next: OAuthCredential): Promise<void> {
-    // Private sidecar is the primary durable copy. It is safe even if OpenCode's
-    // database is locked or being written concurrently.
-    try {
-      mkdirSync(this.cfg.dataDir, { recursive: true });
-      const tmp = `${this.cfg.sidecarPath}.tmp.${process.pid}.${randomUUID()}`;
-      writeFileSync(
-        tmp,
-        JSON.stringify(
-          {
-            version: 1,
-            savedAt: new Date().toISOString(),
-            credential: next,
-          },
-          null,
-          2,
-        ),
-        { mode: 0o600 },
-      );
-      renameSync(tmp, this.cfg.sidecarPath);
-      chmodSync(this.cfg.sidecarPath, 0o600);
-    } catch (error) {
-      log("warn", "Could not persist auth sidecar", {
-        path: this.cfg.sidecarPath,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
-
-    const rowId = previous.rowId;
-    const previousRefresh = previous.credential.type === "oauth" ? previous.credential.refresh : undefined;
-    if (!rowId || !previousRefresh) return;
-
-    let db: Database | null = null;
-    try {
-      db = new Database(this.cfg.dbPath);
-      db.exec("PRAGMA busy_timeout = 2000");
-      const statement = db.prepare(
-        `UPDATE credential
-         SET value = ?, time_updated = ?
-         WHERE id = ? AND json_extract(value, '$.refresh') = ?`,
-      );
-      const result = statement.run(JSON.stringify(next), Date.now(), rowId, previousRefresh);
-      if (result.changes === 0) {
-        log("debug", "OpenCode DB already has a newer credential; left it untouched");
-      }
-    } catch (error) {
-      log("warn", "Could not write refreshed token back to OpenCode DB", {
-        error: error instanceof Error ? error.message : String(error),
-      });
-    } finally {
-      try {
-        db?.close();
-      } catch {
-        /* ignore */
-      }
-    }
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Upstream client
-// ---------------------------------------------------------------------------
-
-type UpstreamRoute = "go" | "zen";
-
-interface ModelCatalog {
-  models: ModelInfo[];
-  routes: Map<string, UpstreamRoute>;
-  byRoute: Record<UpstreamRoute, Map<string, ModelInfo>>;
-  lower: Record<UpstreamRoute, Map<string, string>>;
-  autoLower: Map<string, string>;
-}
-
 function modelInputPrice(model: ModelInfo): number | undefined {
   const input = model.cost?.text?.input;
   if (!input || typeof input !== "object") return undefined;
   return input.price;
 }
 
+function modelOutputPrice(model: ModelInfo): number | undefined {
+  const output = model.cost?.text?.output;
+  if (!output || typeof output !== "object") return undefined;
+  return output.price;
+}
+
+/**
+ * A model is free when it is a chat model and both its input and output price
+ * are zero. The `-free` suffix is not a reliable signal (`big-pickle`), so the
+ * catalog's own pricing is used.
+ */
 function isFreeModel(model: ModelInfo): boolean {
-  return modelInputPrice(model) === 0;
+  if (model.type && model.type !== "chat") return false;
+  return modelInputPrice(model) === 0 && modelOutputPrice(model) === 0;
+}
+
+// ---------------------------------------------------------------------------
+// Upstream catalog
+// ---------------------------------------------------------------------------
+
+interface ModelCatalog {
+  models: ModelInfo[];
+  byId: Map<string, ModelInfo>;
+  lower: Map<string, string>;
 }
 
 class Upstream {
   private catalogCache: { at: number; value: ModelCatalog } | null = null;
   private catalogPromise: Promise<ModelCatalog> | null = null;
 
-  constructor(
-    private readonly cfg: Config,
-    private readonly auth: AuthManager,
-  ) {}
+  constructor(private readonly cfg: Config) {}
 
-  async getModels(force = false): Promise<ModelsResponse> {
+  /** The free chat models this bridge serves, with OpenAI-friendly fields. */
+  async getModels(force = false): Promise<ModelInfo[]> {
     const catalog = await this.getCatalog(force);
-    const data: ModelInfo[] = [];
-    for (const route of ["go", "zen"] as const) {
-      for (const model of catalog.byRoute[route].values()) {
-        data.push({ ...model, id: `${route}/${model.id}` });
-      }
+    let models = catalog.models;
+    if (this.cfg.modelAllowList) {
+      models = models.filter((model) => this.cfg.modelAllowList!.has(model.id.toLowerCase()));
     }
-    return { object: "list", data };
+    return models.map((model) => toPublicModel(model));
+  }
+
+  async getModel(id: string): Promise<ModelInfo | undefined> {
+    const catalog = await this.getCatalog();
+    const canonical = catalog.lower.get(id.toLowerCase()) ?? id;
+    const model = catalog.byId.get(canonical);
+    if (!model) return undefined;
+    if (this.cfg.modelAllowList && !this.cfg.modelAllowList.has(model.id.toLowerCase())) return undefined;
+    return model;
+  }
+
+  /**
+   * Resolve a client-supplied model name to a served free model. Accepts
+   * context tags, legacy prefixes and configured aliases, case-insensitively.
+   */
+  async resolve(rawModel: string): Promise<ModelInfo> {
+    const first = parseModelRef(rawModel);
+    if (!first) {
+      throw new HttpError(400, "`model` must not be empty.", "invalid_request_error", "invalid_model", "model");
+    }
+    const mapped = lookupModelMap(this.cfg.modelMap, first);
+    const id = mapped ? parseModelRef(mapped) : first;
+    const model = await this.getModel(id);
+    if (!model) {
+      throw new HttpError(
+        404,
+        `Model \`${id}\` is not available. This bridge serves OpenCode free models only; see GET /v1/models.`,
+        "invalid_request_error",
+        "model_not_found",
+        "model",
+      );
+    }
+    return model;
   }
 
   private getCatalog(force = false): Promise<ModelCatalog> {
@@ -1083,56 +605,7 @@ class Upstream {
   }
 
   private async loadCatalog(): Promise<ModelCatalog> {
-    const goListPromise = this.fetchModels(`${this.cfg.upstreamGo}/v1/models`);
-    const zenListPromise = this.cfg.freeModels
-      ? this.fetchModels(`${this.cfg.upstreamZenRoot}/v1/models`).catch((error) => {
-          log("warn", "Could not load the Zen model catalog", {
-            error: error instanceof Error ? error.message : String(error),
-          });
-          return [] as ModelInfo[];
-        })
-      : Promise.resolve([] as ModelInfo[]);
-
-    const [goList, zenList] = await Promise.all([goListPromise, zenListPromise]);
-
-    const routes = new Map<string, UpstreamRoute>();
-    const models: ModelInfo[] = [];
-    const byRoute: Record<UpstreamRoute, Map<string, ModelInfo>> = {
-      go: new Map(),
-      zen: new Map(),
-    };
-    const lower: Record<UpstreamRoute, Map<string, string>> = {
-      go: new Map(),
-      zen: new Map(),
-    };
-    const autoLower = new Map<string, string>();
-
-    for (const model of goList) {
-      if (!model || typeof model.id !== "string") continue;
-      const key = model.id.toLowerCase();
-      routes.set(model.id, "go");
-      byRoute.go.set(model.id, model);
-      lower.go.set(key, model.id);
-      autoLower.set(key, model.id);
-      models.push(model);
-    }
-    for (const model of zenList) {
-      if (!model || typeof model.id !== "string") continue;
-      const key = model.id.toLowerCase();
-      byRoute.zen.set(model.id, model);
-      lower.zen.set(key, model.id);
-      // Unprefixed IDs keep routing to Go when both gateways expose them.
-      if (routes.has(model.id)) continue;
-      routes.set(model.id, "zen");
-      models.push(model);
-      if (!autoLower.has(key)) autoLower.set(key, model.id);
-    }
-
-    return { models, routes, byRoute, lower, autoLower };
-  }
-
-  private async fetchModels(url: string): Promise<ModelInfo[]> {
-    const res = await this.fetchAbsolute(url, {
+    const res = await this.fetch("/v1/models", {
       method: "GET",
       headers: { accept: "application/json", "user-agent": USER_AGENT },
       signal: AbortSignal.timeout(30_000),
@@ -1140,8 +613,8 @@ class Upstream {
     if (!res.ok) {
       const text = await res.text().catch(() => "");
       throw new HttpError(
-        res.status === 401 ? 503 : 502,
-        `Could not load OpenCode models (HTTP ${res.status})${text ? `: ${text.slice(0, 300)}` : ""}`,
+        502,
+        `Could not load the OpenCode model catalog (HTTP ${res.status})${text ? `: ${text.slice(0, 300)}` : ""}`,
         "upstream_error",
         "models_unavailable",
       );
@@ -1150,124 +623,49 @@ class Upstream {
     if (!json || !Array.isArray(json.data)) {
       throw new HttpError(502, "OpenCode returned an invalid model list.", "upstream_error");
     }
-    return json.data;
-  }
 
-  /** Resolve a model ID case-insensitively to the catalog's canonical spelling. */
-  async canonicalModel(id: string, route?: UpstreamRoute): Promise<string> {
-    try {
-      const catalog = await this.getCatalog();
-      const key = id.toLowerCase();
-      if (route) return catalog.lower[route].get(key) ?? id;
-      return catalog.autoLower.get(key) ?? id;
-    } catch {
-      return id;
+    const models = json.data.filter((model) => model && typeof model.id === "string" && isFreeModel(model));
+    if (models.length === 0) {
+      throw new HttpError(502, "OpenCode returned no free chat models.", "upstream_error", "models_unavailable");
     }
-  }
-
-  private async routeFor(model: string, forced?: UpstreamRoute): Promise<UpstreamRoute> {
-    if (forced) {
-      if (forced === "zen" && !this.cfg.freeModels) {
-        throw new HttpError(
-          404,
-          "Zen models are disabled by --free-models off.",
-          "invalid_request_error",
-          "model_not_found",
-          "model",
-        );
-      }
-      return forced;
+    const byId = new Map<string, ModelInfo>();
+    const lower = new Map<string, string>();
+    for (const model of models) {
+      byId.set(model.id, model);
+      lower.set(model.id.toLowerCase(), model.id);
     }
-    if (!this.cfg.freeModels) return "go";
-    try {
-      const catalog = await this.getCatalog();
-      const canonical = catalog.autoLower.get(model.toLowerCase()) ?? model;
-      return catalog.routes.get(canonical) ?? "go";
-    } catch {
-      return "go";
-    }
+    return { models, byId, lower };
   }
 
-  async getModel(id: string, route?: UpstreamRoute): Promise<ModelInfo | undefined> {
-    const catalog = await this.getCatalog();
-    const key = id.toLowerCase();
-    if (route) {
-      const canonical = catalog.lower[route].get(key) ?? id;
-      return catalog.byRoute[route].get(canonical);
-    }
-    const canonical = catalog.autoLower.get(key) ?? id;
-    return catalog.models.find((model) => model.id === canonical);
+  /** A raw upstream request, without credentials. */
+  fetch(pathname: string, init: RequestInit): Promise<Response> {
+    const url = `${this.cfg.upstream}${pathname}`;
+    const headers = new Headers(init.headers);
+    headers.set("user-agent", USER_AGENT);
+    return globalThis.fetch(url, { ...init, headers });
   }
+}
 
-  async fetchAbsolute(url: string, init: RequestInit, retryAuth = true): Promise<Response> {
-    const token = await this.auth.getToken(false);
-    const make = (accessToken: string) => {
-      const headers = new Headers(init.headers);
-      headers.set("authorization", `Bearer ${accessToken}`);
-      headers.set("user-agent", USER_AGENT);
-      return fetch(url, { ...init, headers });
-    };
-
-    let res = await make(token);
-    if (res.status === 401 && retryAuth) {
-      await res.body?.cancel().catch(() => undefined);
-      const fresh = await this.auth.getToken(true);
-      res = await make(fresh);
-    }
-    return res;
-  }
-
-  async proxy(
-    pathname: string,
-    search: string,
-    init: RequestInit,
-    model?: string,
-    retryAuth = true,
-    forcedRoute?: UpstreamRoute,
-  ): Promise<Response> {
-    const suffix = pathname.replace(/^\/v1/, "") || "/";
-    const route = model ? await this.routeFor(model, forcedRoute) : (forcedRoute ?? "go");
-    const base = route === "zen" ? this.cfg.upstreamZen : this.cfg.upstreamOpenAI;
-    return this.fetchAbsolute(`${base}${suffix}${search}`, init, retryAuth);
-  }
-
-  async usage(): Promise<Response> {
-    return this.fetchAbsolute(`${this.cfg.upstreamGo}/v1/usage`, {
-      method: "GET",
-      headers: { accept: "application/json", "user-agent": USER_AGENT },
-      signal: AbortSignal.timeout(30_000),
-    });
-  }
-
-  /** True when this model is a free public model on the Zen gateway. */
-  async isFreeZen(model: string, forcedRoute?: UpstreamRoute): Promise<boolean> {
-    if (!this.cfg.freeModels) return false;
-    if (forcedRoute === "go") return false;
-    try {
-      const catalog = await this.getCatalog();
-      const key = model.toLowerCase();
-      const canonical = catalog.autoLower.get(key) ?? model;
-      const route = forcedRoute ?? catalog.routes.get(canonical);
-      if (route !== "zen") return false;
-      const zenId = catalog.lower.zen.get(key) ?? canonical;
-      const info = catalog.byRoute.zen.get(zenId);
-      return !!info && isFreeModel(info);
-    } catch {
-      return false;
-    }
-  }
+/** The shape exposed on /v1/models: the catalog entry plus OpenAI size fields. */
+function toPublicModel(model: ModelInfo): ModelInfo {
+  const context = model.limit?.context;
+  const output = model.limit?.output;
+  return {
+    ...model,
+    ...(typeof context === "number" ? { context_length: context } : {}),
+    ...(typeof output === "number" ? { max_output_tokens: output } : {}),
+  };
 }
 
 // ---------------------------------------------------------------------------
 // Free quota tracker
 // ---------------------------------------------------------------------------
 //
-// OpenCode's free models are anonymous: the upstream limiter keys them by the
-// client IP (and, for authenticated traffic, by API key). The limit is dynamic
-// and resets at 00:00 UTC. We cannot read the remaining allowance from
-// upstream, so we keep a local estimate and cache the last upstream 429. That
-// lets us report quota early and fail fast instead of burning a round trip on
-// a request we already know will be refused.
+// Free models are anonymous: the upstream limiter keys them by the client IP
+// (and, for authenticated traffic, by API key). The allowance resets at 00:00
+// UTC. We cannot read the remaining count from upstream, so we keep a local
+// estimate and cache the last upstream 429. That lets us report quota early and
+// fail fast instead of burning a round trip on a request already refused.
 
 function utcDayKey(now: number): string {
   return new Date(now).toISOString().slice(0, 10);
@@ -1367,7 +765,7 @@ class FreeQuota {
     try {
       mkdirSync(dirname(this.cfg.freeQuotaPath), { recursive: true });
       const tmp = `${this.cfg.freeQuotaPath}.${process.pid}.tmp`;
-      writeFileSync(tmp, JSON.stringify({ version: 1, ...this.state }), { mode: 0o600 });
+      writeFileSync(tmp, JSON.stringify({ version: 2, ...this.state }), { mode: 0o600 });
       renameSync(tmp, this.cfg.freeQuotaPath);
       chmodSync(this.cfg.freeQuotaPath, 0o600);
     } catch (error) {
@@ -1525,14 +923,34 @@ function allowedOrigin(req: Request, cfg: Config): string | null {
   return cfg.cors.includes(origin) ? origin : null;
 }
 
+const EXPOSED_HEADERS = [
+  "x-request-id",
+  "openai-processing-ms",
+  "retry-after",
+  "x-ratelimit-limit-requests",
+  "x-ratelimit-remaining-requests",
+  "x-ratelimit-reset-requests",
+  "x-ratelimit-limit-tokens",
+  "x-ratelimit-remaining-tokens",
+  "x-ratelimit-reset-tokens",
+  "x-free-quota-day",
+  "x-free-quota-used",
+  "x-free-quota-ok",
+  "x-free-quota-failed",
+  "x-free-quota-limit",
+  "x-free-quota-remaining",
+  "x-free-quota-reset",
+  "x-free-quota-reset-in",
+  "x-free-quota-exhausted",
+  "x-free-quota-exhausted-until",
+  "x-free-quota-source",
+].join(", ");
+
 function applyCors(headers: Headers, req: Request, cfg: Config): void {
   const origin = allowedOrigin(req, cfg);
   if (!origin) return;
   headers.set("access-control-allow-origin", origin);
-  headers.set(
-    "access-control-expose-headers",
-    "x-request-id, openai-processing-ms, retry-after, x-ratelimit-limit-requests, x-ratelimit-remaining-requests, x-ratelimit-reset-requests, x-ratelimit-limit-tokens, x-ratelimit-remaining-tokens, x-ratelimit-reset-tokens, x-free-quota-day, x-free-quota-used, x-free-quota-ok, x-free-quota-failed, x-free-quota-limit, x-free-quota-remaining, x-free-quota-reset, x-free-quota-reset-in, x-free-quota-exhausted, x-free-quota-exhausted-until, x-free-quota-source",
-  );
+  headers.set("access-control-expose-headers", EXPOSED_HEADERS);
   if (origin !== "*") headers.set("vary", "Origin");
 }
 
@@ -1606,35 +1024,40 @@ async function readJsonBody(req: Request, maxBytes: number): Promise<Record<stri
   return parsed as Record<string, unknown>;
 }
 
-function shouldTreatAsJson(req: Request, method: string): boolean {
-  if (method === "GET" || method === "HEAD" || method === "DELETE") return false;
-  const contentType = (req.headers.get("content-type") ?? "").toLowerCase();
-  if (!contentType) return true;
-  return contentType.includes("application/json") || contentType.includes("+json");
-}
-
 function isStreamingBody(body: Record<string, unknown> | null): boolean {
   return body?.stream === true;
 }
 
+const PASSTHROUGH_RESPONSE_HEADERS = [
+  "content-type",
+  "openai-version",
+  "openai-processing-ms",
+  "openai-organization",
+  "x-request-id",
+  "retry-after",
+  "x-ratelimit-limit-requests",
+  "x-ratelimit-remaining-requests",
+  "x-ratelimit-reset-requests",
+  "x-ratelimit-limit-tokens",
+  "x-ratelimit-remaining-tokens",
+  "x-ratelimit-reset-tokens",
+  "anthropic-ratelimit-requests-limit",
+  "anthropic-ratelimit-requests-remaining",
+  "anthropic-ratelimit-requests-reset",
+  "anthropic-ratelimit-tokens-limit",
+  "anthropic-ratelimit-tokens-remaining",
+  "anthropic-ratelimit-tokens-reset",
+  "anthropic-ratelimit-input-tokens-limit",
+  "anthropic-ratelimit-input-tokens-remaining",
+  "anthropic-ratelimit-input-tokens-reset",
+  "anthropic-ratelimit-output-tokens-limit",
+  "anthropic-ratelimit-output-tokens-remaining",
+  "anthropic-ratelimit-output-tokens-reset",
+];
+
 function relayHeaders(req: Request, cfg: Config, upstream: Response, streaming: boolean): Headers {
   const headers = baseHeaders(req, cfg);
-
-  const passthrough = [
-    "content-type",
-    "openai-version",
-    "openai-processing-ms",
-    "openai-organization",
-    "x-request-id",
-    "retry-after",
-    "x-ratelimit-limit-requests",
-    "x-ratelimit-remaining-requests",
-    "x-ratelimit-reset-requests",
-    "x-ratelimit-limit-tokens",
-    "x-ratelimit-remaining-tokens",
-    "x-ratelimit-reset-tokens",
-  ];
-  for (const name of passthrough) {
+  for (const name of PASSTHROUGH_RESPONSE_HEADERS) {
     const value = upstream.headers.get(name);
     if (value) headers.set(name, value);
   }
@@ -1677,14 +1100,14 @@ function defaultErrorType(status: number): string {
   return "invalid_request_error";
 }
 
-function errorResponseHeaders(req: Request, cfg: Config, res: Response, requestId: string): Headers {
+function errorResponseHeaders(req: Request, cfg: Config, res: Response, requestId: string, api: ApiKind): Headers {
   const headers = baseHeaders(req, cfg);
   headers.set("content-type", "application/json; charset=utf-8");
   headers.set("cache-control", "no-store");
   headers.set("x-request-id", res.headers.get("x-request-id") ?? requestId);
   const retryAfter = res.headers.get("retry-after");
   if (retryAfter) headers.set("retry-after", retryAfter);
-  if (res.status === 401) headers.set("www-authenticate", "Bearer");
+  if (res.status === 401 && api === "openai") headers.set("www-authenticate", "Bearer");
   return headers;
 }
 
@@ -1739,6 +1162,7 @@ function freeQuotaBlockedResponse(
   cfg: Config,
   snapshot: FreeQuotaSnapshot,
   requestId: string,
+  api: ApiKind = "openai",
 ): Response {
   const headers = baseHeaders(req, cfg);
   headers.set("content-type", "application/json; charset=utf-8");
@@ -1753,12 +1177,17 @@ function freeQuotaBlockedResponse(
       ? `OpenCode free usage limit reached (cached from upstream). Retry after ${until}.`
       : `OpenCode free usage limit reached (local daily budget${snapshot.limit === null ? "" : ` of ${snapshot.limit}`}). Retry after ${until}.`;
 
-  return new Response(
-    JSON.stringify({
-      error: { message, type: "rate_limit_error", code: "FreeUsageLimitError", param: null },
-    }),
-    { status: 429, headers },
-  );
+  const body =
+    api === "anthropic"
+      ? { type: "error", error: { type: "rate_limit_error", message } }
+      : { error: { message, type: "rate_limit_error", code: "FreeUsageLimitError", param: null } };
+  return new Response(JSON.stringify(body), { status: 429, headers });
+}
+
+type ApiKind = "openai" | "anthropic";
+
+function isFreeLimitResponse(status: number, text: string): boolean {
+  return status === 429 && (/free usage limit/i.test(text) || /FreeUsageLimitError/.test(text));
 }
 
 interface RelayMeta {
@@ -1766,7 +1195,8 @@ interface RelayMeta {
   retryAfterSec?: number;
 }
 
-async function relayUpstream(
+/** Relay an OpenAI-shaped response, normalising upstream errors to OpenAI's envelope. */
+async function relayOpenAI(
   req: Request,
   cfg: Config,
   res: Response,
@@ -1778,7 +1208,7 @@ async function relayUpstream(
     // Buffer the error so we can always answer with an OpenAI-shaped body,
     // even when upstream returns HTML or its own error envelope.
     const text = await res.text().catch(() => "");
-    const headers = errorResponseHeaders(req, cfg, res, requestId);
+    const headers = errorResponseHeaders(req, cfg, res, requestId, "openai");
 
     let parsed: unknown = null;
     try {
@@ -1799,20 +1229,11 @@ async function relayUpstream(
           ? record.message
           : `OpenCode upstream returned HTTP ${res.status}.`;
       const upstreamCode = typeof record.code === "string" ? record.code : "";
-      const isFreeLimit =
-        res.status === 429 &&
-        (upstreamType === "FreeUsageLimitError" ||
-          upstreamCode === "FreeUsageLimitError" ||
-          /free usage limit/i.test(message));
-      if (isFreeLimit && meta) {
+      if (isFreeLimitResponse(res.status, text) && meta) {
         meta.freeLimit = true;
         meta.retryAfterSec =
           parseRetryAfter(res.headers.get("retry-after")) ?? secondsUntil(nextUtcMidnight(Date.now()));
       }
-      // Upstream free-tier errors use a non-OpenAI envelope, e.g.
-      //   {"type":"error","error":{"type":"FreeUsageLimitError",...}}
-      // Map those to the closest standard OpenAI error type and keep the
-      // original identifier in `code` so clients can still detect it.
       const body = STANDARD_ERROR_TYPES.has(upstreamType)
         ? {
             error: {
@@ -1836,7 +1257,7 @@ async function relayUpstream(
     const message = text.trim()
       ? text.trim().slice(0, 800)
       : `OpenCode upstream returned HTTP ${res.status}.`;
-    if (res.status === 429 && /free usage limit/i.test(message) && meta) {
+    if (isFreeLimitResponse(res.status, text) && meta) {
       meta.freeLimit = true;
       meta.retryAfterSec =
         parseRetryAfter(res.headers.get("retry-after")) ?? secondsUntil(nextUtcMidnight(Date.now()));
@@ -1859,6 +1280,45 @@ async function relayUpstream(
   return new Response(res.body, { status: res.status, headers });
 }
 
+/**
+ * Relay an Anthropic Messages response. The body is passed through so Claude
+ * Code keeps its own error envelope and SSE events, but the free-limit 429 is
+ * still recognised for the local quota tracker.
+ */
+async function relayAnthropic(
+  req: Request,
+  cfg: Config,
+  res: Response,
+  streaming: boolean,
+  requestId: string,
+  meta?: RelayMeta,
+): Promise<Response> {
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    const headers = errorResponseHeaders(req, cfg, res, requestId, "anthropic");
+    if (isFreeLimitResponse(res.status, text) && meta) {
+      meta.freeLimit = true;
+      meta.retryAfterSec =
+        parseRetryAfter(res.headers.get("retry-after")) ?? secondsUntil(nextUtcMidnight(Date.now()));
+    }
+    const body = text.trim()
+      ? text
+      : JSON.stringify({
+          type: "error",
+          error: { type: defaultErrorType(res.status), message: `OpenCode upstream returned HTTP ${res.status}.` },
+        });
+    return new Response(body, { status: res.status, headers });
+  }
+
+  const headers = relayHeaders(req, cfg, res, streaming);
+  if (!headers.has("x-request-id")) headers.set("x-request-id", requestId);
+
+  if (res.status === 204 || res.status === 304 || !res.body) {
+    return new Response(null, { status: res.status, headers });
+  }
+  return new Response(res.body, { status: res.status, headers });
+}
+
 // ---------------------------------------------------------------------------
 // Public URL helper
 // ---------------------------------------------------------------------------
@@ -1875,7 +1335,6 @@ function publicBase(cfg: Config): string {
 
 interface ServerContext {
   cfg: Config;
-  auth: AuthManager;
   upstream: Upstream;
   limiter: RateLimiter;
   freeQuota: FreeQuota;
@@ -1886,28 +1345,16 @@ function healthResponse(req: Request, ctx: ServerContext): Response {
   const headers = baseHeaders(req, ctx.cfg);
   headers.set("content-type", "application/json; charset=utf-8");
   headers.set("cache-control", "no-store");
-  const info = ctx.auth.info();
-  // /health is intentionally public. Do not expose email / account ids here.
-  const auth = info.configured
-    ? {
-        configured: true,
-        kind: info.kind,
-        source: info.source,
-        expiresAt: info.expiresAt,
-        hasRefresh: info.hasRefresh,
-      }
-    : { configured: false };
   return new Response(
     JSON.stringify({
       status: "ok",
       service: "opencode-openai",
       version: VERSION,
+      mode: "free",
       uptimeSeconds: Math.floor((Date.now() - ctx.startedAt) / 1000),
-      upstream: ctx.cfg.upstreamOpenAI,
-      upstreamFree: ctx.cfg.freeModels ? ctx.cfg.upstreamZen : null,
-      freeModels: ctx.cfg.freeModels,
+      upstream: ctx.cfg.upstream,
+      endpoints: ["/v1/models", "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/free-usage"],
       freeQuota: freeQuotaPublic(ctx.freeQuota.snapshot()),
-      auth,
     }),
     { status: 200, headers },
   );
@@ -1920,18 +1367,14 @@ function infoResponse(req: Request, ctx: ServerContext): Response {
     JSON.stringify({
       name: "opencode-openai",
       version: VERSION,
-      description: "OpenAI-compatible API backed by OpenCode Go and Zen.",
-      upstreams: {
-        go: ctx.cfg.upstreamOpenAI,
-        free: ctx.cfg.freeModels ? ctx.cfg.upstreamZen : null,
-      },
+      description: "OpenAI- and Anthropic-compatible API backed by OpenCode's free models.",
+      mode: "free",
+      upstream: ctx.cfg.upstream,
       endpoints: [
         "/v1/models",
         "/v1/chat/completions",
         "/v1/responses",
-        "/v1/embeddings",
-        "/v1/decisions",
-        "/v1/usage",
+        "/v1/messages",
         "/v1/free-usage",
         "/health",
       ],
@@ -1942,15 +1385,7 @@ function infoResponse(req: Request, ctx: ServerContext): Response {
 }
 
 async function modelsResponse(req: Request, ctx: ServerContext): Promise<Response> {
-  const models = await ctx.upstream.getModels();
-  let data = models.data;
-  if (ctx.cfg.modelAllowList) {
-    data = data.filter((m) => {
-      const slash = m.id.indexOf("/");
-      const base = slash >= 0 ? m.id.slice(slash + 1) : m.id;
-      return ctx.cfg.modelAllowList!.has(base.toLowerCase());
-    });
-  }
+  const data = await ctx.upstream.getModels();
   const headers = baseHeaders(req, ctx.cfg);
   headers.set("content-type", "application/json; charset=utf-8");
   headers.set("cache-control", "private, max-age=300");
@@ -1964,97 +1399,68 @@ async function modelByIdResponse(req: Request, ctx: ServerContext, rawId: string
   } catch {
     /* keep the raw value */
   }
-  const ref = resolveModelRef(decoded, ctx.cfg);
-  const id = ref.id;
-  const model = await ctx.upstream.getModel(id, ref.route);
-  if (!model) {
-    return jsonError(404, `Model \`${id}\` not found.`, "invalid_request_error", "model_not_found", "model");
-  }
-  const outbound = ref.route ? { ...model, id: `${ref.route}/${model.id}` } : model;
+  const model = await ctx.upstream.resolve(decoded);
   const headers = baseHeaders(req, ctx.cfg);
   headers.set("content-type", "application/json; charset=utf-8");
   headers.set("cache-control", "private, max-age=300");
-  return new Response(JSON.stringify(outbound), { status: 200, headers });
+  return new Response(JSON.stringify(toPublicModel(model)), { status: 200, headers });
 }
+
+const UPSTREAM_PATHS: Record<string, { api: ApiKind; path: string }> = {
+  "/v1/chat/completions": { api: "openai", path: "/openai/v1/chat/completions" },
+  "/v1/responses": { api: "openai", path: "/openai/v1/responses" },
+  "/v1/messages": { api: "anthropic", path: "/anthropic/v1/messages" },
+};
 
 async function proxyRequest(req: Request, url: URL, ctx: ServerContext, requestId: string): Promise<Response> {
   const method = req.method.toUpperCase();
   const pathname = url.pathname;
-  const suffix = pathname.replace(/^\/v1/, "");
-
-  if (suffix.includes("..") || pathname.includes("\u0000")) {
-    throw new HttpError(400, "Invalid path.", "invalid_request_error", "invalid_path");
+  const target = UPSTREAM_PATHS[pathname];
+  if (!target) {
+    throw new HttpError(404, `Unknown endpoint: ${pathname}`, "invalid_request_error", "not_found");
   }
 
-  if (pathname === "/v1/usage" || pathname === "/usage") {
-    const res = await ctx.upstream.usage();
-    return relayUpstream(req, ctx.cfg, res, false, requestId);
+  if (method !== "POST") {
+    throw new HttpError(405, "Method not allowed.", "invalid_request_error", "method_not_allowed", null, {
+      allow: "POST",
+    });
   }
 
-  const jsonRequest = shouldTreatAsJson(req, method);
-  let body: Record<string, unknown> | null = null;
-  let outgoingBody: BodyInit | null = null;
-  let contentType = req.headers.get("content-type") ?? undefined;
-  let forcedRoute: UpstreamRoute | undefined;
+  const body = await readJsonBody(req, ctx.cfg.maxBodyBytes);
+  if (!body) {
+    throw new HttpError(400, "Request body is required.", "invalid_request_error", "missing_body");
+  }
+  const rawModel = body.model;
+  if (typeof rawModel !== "string" || !rawModel.trim()) {
+    throw new HttpError(400, "Missing required field: `model`.", "invalid_request_error", "missing_model", "model");
+  }
 
-  if (jsonRequest && method !== "GET" && method !== "HEAD") {
-    body = await readJsonBody(req, ctx.cfg.maxBodyBytes);
-    if (body) {
-      const rawModel = body.model;
-      if (typeof rawModel === "string") {
-        const ref = resolveModelRef(rawModel, ctx.cfg);
-        forcedRoute = ref.route;
-        let model = ref.id;
-        if (!model) {
-          throw new HttpError(400, "`model` must not be empty.", "invalid_request_error", "invalid_model", "model");
-        }
-        model = await ctx.upstream.canonicalModel(model, ref.route);
-        if (ctx.cfg.modelAllowList && !ctx.cfg.modelAllowList.has(model.toLowerCase())) {
-          throw new HttpError(404, `Model \`${model}\` is not allowed by this bridge.`, "invalid_request_error", "model_not_found", "model");
-        }
-        body.model = model;
-      } else if (
-        ["/v1/chat/completions", "/v1/responses", "/v1/embeddings", "/v1/completions", "/v1/decisions"].includes(pathname) &&
-        rawModel == null
-      ) {
-        throw new HttpError(400, "Missing required field: `model`.", "invalid_request_error", "missing_model", "model");
-      }
-      outgoingBody = JSON.stringify(body);
-      contentType = "application/json";
-    }
-  } else if (method !== "GET" && method !== "HEAD") {
-    // Multipart, form data, binary uploads, ... forward untouched.
-    outgoingBody = req.body;
+  const model = await ctx.upstream.resolve(rawModel);
+  body.model = model.id;
+
+  const gate = ctx.freeQuota.begin(model.id);
+  if (!gate.allowed) {
+    log("warn", "Blocked free request by local quota", { requestId, model: model.id });
+    return freeQuotaBlockedResponse(req, ctx.cfg, gate.snapshot, requestId, target.api);
   }
 
   const clientKey = clientKeyFromRequest(req) ?? "local";
   const sessionId = deriveSessionId(req, body, clientKey);
   const streaming = isStreamingBody(body) || (req.headers.get("accept") ?? "").includes("text/event-stream");
   const timeout = streaming ? ctx.cfg.streamTimeoutMs : ctx.cfg.requestTimeoutMs;
-  const requestedModel = body && typeof body.model === "string" ? body.model : undefined;
-  const freeZen = requestedModel ? await ctx.upstream.isFreeZen(requestedModel, forcedRoute) : false;
-
-  let freeQuotaSnapshot: FreeQuotaSnapshot | null = null;
-  if (freeZen && requestedModel) {
-    const gate = ctx.freeQuota.begin(requestedModel);
-    if (!gate.allowed) {
-      log("warn", "Blocked free request by local quota", { requestId, model: requestedModel });
-      return freeQuotaBlockedResponse(req, ctx.cfg, gate.snapshot, requestId);
-    }
-    freeQuotaSnapshot = gate.snapshot;
-  }
 
   const headers = new Headers();
-  if (contentType) headers.set("content-type", contentType);
+  headers.set("content-type", "application/json");
   headers.set("accept", streaming ? "text/event-stream" : "application/json");
-  headers.set("user-agent", USER_AGENT);
   headers.set("x-opencode-session", sessionId);
   headers.set("x-request-id", requestId);
-
-  const passthroughHeaders = ["openai-beta", "idempotency-key", "accept-language"];
+  const passthroughHeaders = ["openai-beta", "idempotency-key", "accept-language", "anthropic-version", "anthropic-beta"];
   for (const name of passthroughHeaders) {
     const value = req.headers.get(name);
     if (value) headers.set(name, value);
+  }
+  if (target.api === "anthropic" && !headers.has("anthropic-version")) {
+    headers.set("anthropic-version", "2023-06-01");
   }
 
   const signals: AbortSignal[] = [];
@@ -2062,25 +1468,17 @@ async function proxyRequest(req: Request, url: URL, ctx: ServerContext, requestI
   if (req.signal) signals.push(req.signal);
   const signal = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
 
+  const search = url.search || "";
   let upstream: Response;
   try {
-    upstream = await ctx.upstream.proxy(
-      pathname,
-      url.search,
-      {
-        method,
-        headers,
-        body: outgoingBody,
-        signal,
-      },
-      body && typeof body.model === "string" ? body.model : undefined,
-      true,
-      forcedRoute,
-    );
+    upstream = await ctx.upstream.fetch(`${target.path}${search}`, {
+      method,
+      headers,
+      body: JSON.stringify(body),
+      signal,
+    });
   } catch (error) {
-    if (freeZen && requestedModel) {
-      ctx.freeQuota.finish(requestedModel, false, false);
-    }
+    ctx.freeQuota.finish(model.id, false, false);
     if (error instanceof HttpError) throw error;
     const name = error instanceof Error ? error.name : "";
     if (name === "AbortError" || name === "TimeoutError") {
@@ -2099,17 +1497,15 @@ async function proxyRequest(req: Request, url: URL, ctx: ServerContext, requestI
     ((upstream.headers.get("content-type") ?? "").toLowerCase().includes("text/event-stream") ||
       (streaming && !upstreamBodyIsJson(upstream)));
   const relayMeta: RelayMeta = {};
-  const relayed = await relayUpstream(req, ctx.cfg, upstream, sse, requestId, relayMeta);
-  if (freeZen && requestedModel) {
-    const snapshot = ctx.freeQuota.finish(
-      requestedModel,
-      upstream.ok,
-      Boolean(relayMeta.freeLimit),
-      relayMeta.retryAfterSec,
-    );
-    return attachFreeQuotaHeaders(relayed, snapshot);
-  }
-  return relayed;
+  const relay = target.api === "anthropic" ? relayAnthropic : relayOpenAI;
+  const relayed = await relay(req, ctx.cfg, upstream, sse, requestId, relayMeta);
+  const snapshot = ctx.freeQuota.finish(
+    model.id,
+    upstream.ok,
+    Boolean(relayMeta.freeLimit),
+    relayMeta.retryAfterSec,
+  );
+  return attachFreeQuotaHeaders(relayed, snapshot);
 }
 
 async function handleRequest(
@@ -2127,10 +1523,10 @@ async function handleRequest(
     const headers = baseHeaders(req, ctx.cfg);
     const origin = allowedOrigin(req, ctx.cfg);
     if (origin) {
-      headers.set("access-control-allow-methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+      headers.set("access-control-allow-methods", "GET, POST, OPTIONS");
       headers.set(
         "access-control-allow-headers",
-        "authorization, content-type, accept, x-api-key, x-opencode-session, x-session-affinity, x-session-id, x-conversation-id, openai-beta, idempotency-key, x-request-id",
+        "authorization, content-type, accept, x-api-key, x-opencode-session, x-session-affinity, x-session-id, x-conversation-id, openai-beta, anthropic-version, anthropic-beta, idempotency-key, x-request-id",
       );
       headers.set("access-control-max-age", "86400");
     }
@@ -2149,7 +1545,7 @@ async function handleRequest(
   }
 
   const isV1 = pathname === "/v1" || pathname.startsWith("/v1/");
-  const isAlias = ["/models", "/chat/completions", "/responses", "/embeddings", "/completions", "/usage", "/free-usage"].includes(pathname);
+  const isAlias = ["/models", "/chat/completions", "/responses", "/messages", "/free-usage", "/usage"].includes(pathname);
 
   if (!isV1 && !isAlias) {
     return jsonError(404, `Unknown endpoint: ${pathname}`, "invalid_request_error", "not_found");
@@ -2193,7 +1589,7 @@ async function handleRequest(
     return new Response(
       JSON.stringify({
         object: "free_usage",
-        freeModels: ctx.cfg.freeModels,
+        mode: "free",
         ...freeQuotaPublic(snapshot),
       }),
       { status: 200, headers },
@@ -2204,6 +1600,15 @@ async function handleRequest(
   }
   if (normalized === "/v1" && (req.method === "GET" || req.method === "HEAD")) {
     return infoResponse(req, ctx);
+  }
+
+  if (normalized === "/v1/usage") {
+    throw new HttpError(
+      404,
+      "Usage accounting is not available in free mode. See GET /v1/free-usage for the local daily allowance.",
+      "invalid_request_error",
+      "not_found",
+    );
   }
 
   const allowedMethods = new Set(["GET", "POST", "PUT", "PATCH", "DELETE"]);
@@ -2262,18 +1667,9 @@ async function main(): Promise<void> {
     log("warn", "Listening on a non-loopback address without client authentication", { host: cfg.hostname });
   }
 
-  const auth = new AuthManager(cfg);
-  const state = await auth.init();
-  if (!state) {
-    log("warn", "No OpenCode credentials found yet; API calls will fail until `opencode auth login` is run");
-  }
-
-  const upstream = new Upstream(cfg, auth);
-
   const ctx: ServerContext = {
     cfg,
-    auth,
-    upstream,
+    upstream: new Upstream(cfg),
     limiter: new RateLimiter(cfg.rateLimit),
     freeQuota: new FreeQuota(cfg),
     startedAt: Date.now(),
@@ -2318,16 +1714,11 @@ async function main(): Promise<void> {
     },
   });
 
-  const info = auth.info();
   log("info", "opencode-openai started", {
     version: VERSION,
+    mode: "free",
     url: `http://${cfg.hostname}:${server.port}/v1`,
-    upstream: cfg.upstreamOpenAI,
-    upstreamFree: cfg.freeModels ? cfg.upstreamZen : null,
-    freeModels: cfg.freeModels,
-    authSource: info.source ?? null,
-    authKind: info.kind ?? null,
-    authExpiresAt: info.expiresAt ?? null,
+    upstream: cfg.upstream,
     clientAuth: cfg.clientApiKey ? "bearer" : "disabled (loopback)",
     cors: cfg.cors.length ? cfg.cors.join(",") : "off",
     rateLimit: cfg.rateLimit || "off",
