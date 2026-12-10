@@ -7,7 +7,7 @@ GET  /v1/models                 free chat models (bare IDs)
 POST /v1/chat/completions       OpenAI Chat Completions
 POST /v1/responses              OpenAI Responses
 POST /v1/messages               Anthropic Messages
-GET  /v1/free-usage             the daily free allowance, as this bridge sees it
+GET  /v1/usage                  daily free allowance and per-minute rate limit
 GET  /health                    liveness and configuration
 ```
 
@@ -34,9 +34,9 @@ The list is operated by OpenCode ("free for a limited time") and changes without
 | `POST` | `/v1/chat/completions` | `https://opencode.ai/inference/openai/v1/chat/completions` |
 | `POST` | `/v1/responses` | `https://opencode.ai/inference/openai/v1/responses` |
 | `POST` | `/v1/messages` | `https://opencode.ai/inference/anthropic/v1/messages` |
-| `GET` | `/v1/free-usage` | local |
+| `GET` | `/v1/usage` | local |
 
-Alias paths without `/v1` also work: `/models`, `/chat/completions`, `/responses`, `/messages`, `/free-usage`.
+Alias paths without `/v1` also work: `/models`, `/chat/completions`, `/responses`, `/messages`, `/usage`. `/v1/free-usage` is kept as an alias of `/v1/usage`.
 
 Streaming responses (SSE) are passed through as they arrive. Tool calls, reasoning fields, vision input, structured output and the rest of each API's request body are forwarded unchanged; the bridge only rewrites `model` to the catalog's canonical spelling.
 
@@ -88,32 +88,59 @@ export ANTHROPIC_MODEL=deepseek-v4.1-flash-free
 
 The bridge ignores the client token: any non-empty value works, and none is forwarded upstream.
 
-## Free quota
+## Quota and rate limits
 
-`GET /v1/free-usage` reports the bridge's view of today's allowance:
+There is no per-account quota endpoint in either vendor API: OpenAI clients read
+`x-ratelimit-*` response headers, Anthropic clients read `anthropic-ratelimit-*`,
+and Claude Code additionally reads `anthropic-ratelimit-unified-*` to draw its
+usage bars. The bridge emits all three families on every response, plus its own
+daily allowance view.
+
+`GET /v1/usage` returns the bridge's view of today's allowance and the live
+per-minute limiter:
 
 ```json
 {
-  "object": "free_usage",
+  "object": "usage",
   "mode": "free",
-  "day": "2026-12-10",
-  "used": 12,
-  "limit": null,
-  "remaining": null,
-  "exhausted": false,
-  "exhaustedUntil": null,
-  "source": null,
-  "resetsAt": "2026-12-11T00:00:00.000Z",
-  "resetInSec": 40000
+  "daily": {
+    "day": "2026-12-10",
+    "used": 12,
+    "limit": 200,
+    "remaining": 188,
+    "exhausted": false,
+    "exhaustedUntil": null,
+    "source": null,
+    "resetsAt": "2026-12-11T00:00:00.000Z",
+    "resetInSec": 40000
+  },
+  "rateLimit": {
+    "requestsPerMinute": 300,
+    "remaining": 299,
+    "resetInSec": 1
+  }
 }
 ```
 
-- `used` counts requests this process accepted today; it is an estimate, not the gateway's counter.
-- The exact allowance is dynamic and not published. The gateway's `429` is cached so later requests fail fast (`source: "upstream"`, `exhausted: true`).
-- `OPENCODE_OPENAI_FREE_DAILY_LIMIT` adds an optional local hard cap (`source: "local"`).
-- Every response carries `x-free-quota-*` headers with the same data.
+Headers on model responses:
 
-The limit is shared by everyone behind the same egress IP. A NAT, office network or cloud instance can therefore start the day with the allowance already spent; `/v1/free-usage` shows that immediately, and switching to a different network resets the bucket.
+| Family | Headers |
+| --- | --- |
+| OpenAI | `x-ratelimit-limit-requests`, `x-ratelimit-remaining-requests`, `x-ratelimit-reset-requests` |
+| Anthropic | `anthropic-ratelimit-requests-limit`, `-remaining`, `-reset` (RFC 3339) |
+| Claude Code | `anthropic-ratelimit-unified-5h-utilization`, `-5h-reset`, `-5h-status`, `anthropic-ratelimit-unified-status` |
+| Bridge | `x-free-quota-day`, `-used`, `-limit`, `-remaining`, `-reset`, `-reset-in`, `-exhausted`, `-exhausted-until`, `-source` |
+
+The free tier has no 5-hour/weekly split, so the daily allowance is mapped onto
+the unified **5-hour** window (utilization, reset at UTC midnight, status
+`allowed` / `allowed_warning` at 80% / `rejected`). Rate-limit headers describe
+the bridge's per-minute client limiter (`OPENCODE_OPENAI_RATE_LIMIT`).
+
+- `used` counts requests this process accepted today; it is an estimate, not the gateway's counter.
+- `OPENCODE_OPENAI_FREE_DAILY_LIMIT` (default `200`, the allowance OpenCode published for free models) is enforced locally and is what the quota fields display. Set `0` to disable the local cap and show `limit: null`.
+- The upstream allowance is dynamic and shared per IP. Its `429` is cached so later requests fail fast (`source: "upstream"`, `exhausted: true`), and a `retry-after` is attached.
+
+The limit is shared by everyone behind the same egress IP. A NAT, office network or cloud instance can therefore start the day with the allowance already spent; `/v1/usage` shows that immediately, and switching to a different network resets the bucket.
 
 ## Configuration
 
@@ -125,7 +152,7 @@ All variables are optional.
 | `OPENCODE_OPENAI_PORT` | `8787` | Listen port |
 | `OPENCODE_OPENAI_API_KEY` | — | Client bearer key (required for non-loopback) |
 | `OPENCODE_OPENAI_UPSTREAM` | `https://opencode.ai/inference` | Upstream root |
-| `OPENCODE_OPENAI_FREE_DAILY_LIMIT` | `0` | Local daily cap (0 = off) |
+| `OPENCODE_OPENAI_FREE_DAILY_LIMIT` | `200` | Local daily cap, also shown as the quota limit (0 = off) |
 | `OPENCODE_OPENAI_FREE_QUOTA_FILE` | `~/.local/share/opencode-openai/free-quota.json` | Quota tracker |
 | `OPENCODE_OPENAI_CORS` | off | Comma-separated origins, or `*` |
 | `OPENCODE_OPENAI_RATE_LIMIT` | `300` | Requests/minute per client (0 = off) |
@@ -190,5 +217,5 @@ systemctl --user enable --now opencode-openai.service
 
 - Credential options are gone: `OPENCODE_DATA_DIR`, `OPENCODE_DB`, `OPENCODE_API_KEY`, `OPENCODE_GO_API_KEY`, `OPENCODE_OPENAI_ZEN_UPSTREAM`, `OPENCODE_OPENAI_FREE_MODELS`.
 - `/v1/models` returns bare IDs; old prefixed IDs still resolve but lose their meaning.
-- Go and paid models, `/v1/embeddings`, `/v1/decisions` and `/v1/usage` are no longer served.
+- Go and paid models, `/v1/embeddings` and `/v1/decisions` are no longer served. `/v1/usage` now reports the free allowance.
 - Go subscribers can point a standard harness directly at `https://opencode.ai/inference/go` with a Console API key (`oc_sk_...`) and an `x-opencode-session` header; that path does not need this bridge.

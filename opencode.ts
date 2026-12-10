@@ -6,7 +6,7 @@
  *
  * Free models are the `opencode` chat models with a zero price. They need no
  * credential and no sign-in: the upstream gateway counts them against a daily
- * allowance keyed by the caller's network (see `/v1/free-usage`). This bridge
+ * allowance keyed by the caller's network (see `/v1/usage`). This bridge
  * only serves those models, so it never reads OpenCode's credential store.
  *
  * Endpoints (also available without the `/v1` prefix):
@@ -14,7 +14,7 @@
  *   POST /v1/chat/completions        OpenAI Chat Completions
  *   POST /v1/responses               OpenAI Responses
  *   POST /v1/messages                Anthropic Messages
- *   GET  /v1/free-usage              local view of the daily free allowance
+ *   GET  /v1/usage                  daily free allowance and per-minute rate limit
  *   GET  /health                     liveness and configuration
  *
  * Upstream: https://opencode.ai/inference
@@ -30,7 +30,7 @@
  *   OPENCODE_OPENAI_PORT          Listen port (default 8787)
  *   OPENCODE_OPENAI_HOST          Listen host (default 127.0.0.1)
  *   OPENCODE_OPENAI_UPSTREAM      Override the upstream root (default https://opencode.ai/inference)
- *   OPENCODE_OPENAI_FREE_DAILY_LIMIT  Optional local hard cap for requests/day (0 = off)
+ *   OPENCODE_OPENAI_FREE_DAILY_LIMIT  Local daily cap (default 200; 0 = off)
  *   OPENCODE_OPENAI_FREE_QUOTA_FILE   Local free-quota tracker file
  *   OPENCODE_OPENAI_CORS          Comma-separated origins, or "*" (default: off)
  *   OPENCODE_OPENAI_RATE_LIMIT    Requests/minute per client (0 = disabled, default 300)
@@ -252,7 +252,7 @@ function parseConfig(argv: string[]): Config {
     hostname: stripEmpty(process.env.OPENCODE_OPENAI_HOST) ?? "127.0.0.1",
     port: parseIntEnv("OPENCODE_OPENAI_PORT", parseIntEnv("PORT", 8787)),
     upstream: normalizeBase(process.env.OPENCODE_OPENAI_UPSTREAM ?? DEFAULT_UPSTREAM),
-    freeDailyLimit: Math.max(0, parseIntEnv("OPENCODE_OPENAI_FREE_DAILY_LIMIT", 0)),
+    freeDailyLimit: Math.max(0, parseIntEnv("OPENCODE_OPENAI_FREE_DAILY_LIMIT", 200)),
     freeQuotaPath: expandHome(
       stripEmpty(process.env.OPENCODE_OPENAI_FREE_QUOTA_FILE) ??
         join(defaultDataDir(), "free-quota.json"),
@@ -310,7 +310,7 @@ Endpoints (the /v1 prefix is optional):
   POST /v1/chat/completions      OpenAI Chat Completions
   POST /v1/responses             OpenAI Responses
   POST /v1/messages              Anthropic Messages
-  GET  /v1/free-usage            Daily free allowance as this bridge sees it
+  GET  /v1/usage                 Daily free allowance and per-minute rate limit
   GET  /health                   Liveness and configuration
 
 Usage:
@@ -321,7 +321,7 @@ Options:
   --host <host>           Listen host (default: 127.0.0.1)
   --api-key <key>         Require this bearer token from clients
   --upstream <url>        Upstream root (default: https://opencode.ai/inference)
-  --free-daily-limit <n>  Local hard cap for requests/day (0 = off)
+  --free-daily-limit <n>  Local daily cap (default 200; 0 = off)
   --free-quota-file <p>   Free-quota tracker file
   --cors <origins>        Comma-separated allowed origins, or "*"
   --rate-limit <n>        Requests/minute per client (0 disables)
@@ -838,6 +838,7 @@ class FreeQuota {
   private snapshotOf(state: FreeQuotaState, now: number): FreeQuotaSnapshot {
     const limit = this.cfg.freeDailyLimit > 0 ? this.cfg.freeDailyLimit : null;
     const exhausted = state.exhaustedUntil > now;
+    const remaining = limit === null ? null : exhausted ? 0 : Math.max(0, limit - state.used);
     const resetAt = Math.max(nextUtcMidnight(now), exhausted ? state.exhaustedUntil : 0);
     return {
       day: state.day,
@@ -845,7 +846,7 @@ class FreeQuota {
       ok: state.ok,
       failed: state.failed,
       limit,
-      remaining: limit === null ? null : Math.max(0, limit - state.used),
+      remaining,
       exhausted,
       exhaustedUntil: exhausted ? new Date(state.exhaustedUntil).toISOString() : null,
       source: exhausted ? state.source : null,
@@ -866,14 +867,28 @@ interface Bucket {
   updated: number;
 }
 
+interface RateInfo {
+  ok: boolean;
+  /** Seconds to wait before retrying when the bucket is empty. */
+  retryAfter: number;
+  /** Requests allowed per minute (0 when rate limiting is off). */
+  limit: number;
+  /** Requests left in the current window. */
+  remaining: number;
+  /** Milliseconds until the bucket is fully replenished. */
+  resetAfterMs: number;
+}
+
 class RateLimiter {
   private readonly buckets = new Map<string, Bucket>();
   private lastSweep = Date.now();
 
   constructor(private readonly perMinute: number) {}
 
-  take(key: string): { ok: boolean; retryAfter: number } {
-    if (this.perMinute <= 0) return { ok: true, retryAfter: 0 };
+  take(key: string): RateInfo {
+    if (this.perMinute <= 0) {
+      return { ok: true, retryAfter: 0, limit: 0, remaining: 0, resetAfterMs: 0 };
+    }
     const now = Date.now();
     const capacity = this.perMinute;
     const refillPerMs = capacity / 60_000;
@@ -885,13 +900,25 @@ class RateLimiter {
       bucket.tokens = Math.min(capacity, bucket.tokens + (now - bucket.updated) * refillPerMs);
       bucket.updated = now;
     }
+    this.sweep(now);
     if (bucket.tokens >= 1) {
       bucket.tokens -= 1;
-      this.sweep(now);
-      return { ok: true, retryAfter: 0 };
+      return {
+        ok: true,
+        retryAfter: 0,
+        limit: capacity,
+        remaining: Math.floor(bucket.tokens),
+        resetAfterMs: Math.ceil((capacity - bucket.tokens) / refillPerMs),
+      };
     }
-    this.sweep(now);
-    return { ok: false, retryAfter: Math.max(1, Math.ceil((1 - bucket.tokens) / refillPerMs / 1000)) };
+    const retryAfter = Math.max(1, Math.ceil((1 - bucket.tokens) / refillPerMs / 1000));
+    return {
+      ok: false,
+      retryAfter,
+      limit: capacity,
+      remaining: 0,
+      resetAfterMs: Math.ceil((capacity - bucket.tokens) / refillPerMs),
+    };
   }
 
   private sweep(now: number): void {
@@ -933,6 +960,14 @@ const EXPOSED_HEADERS = [
   "x-ratelimit-limit-tokens",
   "x-ratelimit-remaining-tokens",
   "x-ratelimit-reset-tokens",
+  "anthropic-ratelimit-requests-limit",
+  "anthropic-ratelimit-requests-remaining",
+  "anthropic-ratelimit-requests-reset",
+  "anthropic-ratelimit-unified-status",
+  "anthropic-ratelimit-unified-reset",
+  "anthropic-ratelimit-unified-5h-utilization",
+  "anthropic-ratelimit-unified-5h-reset",
+  "anthropic-ratelimit-unified-5h-status",
   "x-free-quota-day",
   "x-free-quota-used",
   "x-free-quota-ok",
@@ -1137,9 +1172,74 @@ function freeQuotaHeaders(snapshot: FreeQuotaSnapshot): Record<string, string> {
   return headers;
 }
 
-function attachFreeQuotaHeaders(res: Response, snapshot: FreeQuotaSnapshot): Response {
+function formatOpenAIDuration(ms: number): string {
+  const total = Math.max(0, Math.ceil(ms));
+  if (total < 1000) return `${total}ms`;
+  const seconds = Math.ceil(total / 1000);
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  const secs = seconds % 60;
+  let out = "";
+  if (hours > 0) out += `${hours}h`;
+  if (minutes > 0) out += `${minutes}m`;
+  if (secs > 0 || out === "") out += `${secs}s`;
+  return out;
+}
+
+/** The unified-window status Claude Code understands. */
+function unifiedStatus(snapshot: FreeQuotaSnapshot): "allowed" | "allowed_warning" | "rejected" {
+  if (snapshot.exhausted) return "rejected";
+  if (snapshot.limit && snapshot.used / snapshot.limit >= 0.8) return "allowed_warning";
+  return "allowed";
+}
+
+/**
+ * Attach quota and rate-limit metadata in the shape each API documents.
+ *
+ * - OpenAI clients read `x-ratelimit-*` response headers (per-minute window).
+ * - Anthropic clients read `anthropic-ratelimit-*` response headers.
+ * - Claude Code additionally reads `anthropic-ratelimit-unified-*` for its
+ *   usage bars; we map the daily free allowance onto the 5-hour window, since
+ *   the free tier has no 5-hour/weekly split.
+ *
+ * The daily allowance itself is always reported in `x-free-quota-*` and on
+ * GET /v1/usage, because neither vendor API has a header for a daily quota.
+ */
+function attachQuotaHeaders(
+  res: Response,
+  snapshot: FreeQuotaSnapshot,
+  api: ApiKind,
+  rate: RateInfo,
+): Response {
   const headers = new Headers(res.headers);
   for (const [name, value] of Object.entries(freeQuotaHeaders(snapshot))) headers.set(name, value);
+
+  const now = Date.now();
+  if (rate.limit > 0) {
+    if (api === "openai") {
+      headers.set("x-ratelimit-limit-requests", String(rate.limit));
+      headers.set("x-ratelimit-remaining-requests", String(rate.remaining));
+      headers.set("x-ratelimit-reset-requests", formatOpenAIDuration(rate.resetAfterMs));
+    } else {
+      headers.set("anthropic-ratelimit-requests-limit", String(rate.limit));
+      headers.set("anthropic-ratelimit-requests-remaining", String(rate.remaining));
+      headers.set("anthropic-ratelimit-requests-reset", new Date(now + rate.resetAfterMs).toISOString());
+    }
+  }
+
+  if (api === "anthropic" && snapshot.limit && snapshot.limit > 0) {
+    const utilization = snapshot.used / snapshot.limit;
+    const resetSec = Math.floor(new Date(snapshot.resetsAt).getTime() / 1000);
+    headers.set("anthropic-ratelimit-unified-5h-utilization", utilization.toFixed(4));
+    headers.set("anthropic-ratelimit-unified-5h-reset", String(resetSec));
+    headers.set("anthropic-ratelimit-unified-5h-status", unifiedStatus(snapshot));
+    headers.set("anthropic-ratelimit-unified-reset", String(resetSec));
+    headers.set("anthropic-ratelimit-unified-status", unifiedStatus(snapshot));
+  }
+
+  if (snapshot.exhausted && !headers.has("retry-after")) {
+    headers.set("retry-after", String(snapshot.resetInSec));
+  }
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }
 
@@ -1163,6 +1263,7 @@ function freeQuotaBlockedResponse(
   snapshot: FreeQuotaSnapshot,
   requestId: string,
   api: ApiKind = "openai",
+  rate?: RateInfo,
 ): Response {
   const headers = baseHeaders(req, cfg);
   headers.set("content-type", "application/json; charset=utf-8");
@@ -1170,6 +1271,29 @@ function freeQuotaBlockedResponse(
   headers.set("x-request-id", requestId);
   headers.set("retry-after", String(snapshot.resetInSec));
   for (const [name, value] of Object.entries(freeQuotaHeaders(snapshot))) headers.set(name, value);
+  if (rate) {
+    const now = Date.now();
+    if (rate.limit > 0) {
+      if (api === "openai") {
+        headers.set("x-ratelimit-limit-requests", String(rate.limit));
+        headers.set("x-ratelimit-remaining-requests", String(rate.remaining));
+        headers.set("x-ratelimit-reset-requests", formatOpenAIDuration(rate.resetAfterMs));
+      } else {
+        headers.set("anthropic-ratelimit-requests-limit", String(rate.limit));
+        headers.set("anthropic-ratelimit-requests-remaining", String(rate.remaining));
+        headers.set("anthropic-ratelimit-requests-reset", new Date(now + rate.resetAfterMs).toISOString());
+      }
+    }
+    if (api === "anthropic" && snapshot.limit && snapshot.limit > 0) {
+      const utilization = snapshot.used / snapshot.limit;
+      const resetSec = Math.floor(new Date(snapshot.resetsAt).getTime() / 1000);
+      headers.set("anthropic-ratelimit-unified-5h-utilization", utilization.toFixed(4));
+      headers.set("anthropic-ratelimit-unified-5h-reset", String(resetSec));
+      headers.set("anthropic-ratelimit-unified-5h-status", unifiedStatus(snapshot));
+      headers.set("anthropic-ratelimit-unified-reset", String(resetSec));
+      headers.set("anthropic-ratelimit-unified-status", unifiedStatus(snapshot));
+    }
+  }
 
   const until = snapshot.exhaustedUntil ?? snapshot.resetsAt;
   const message =
@@ -1353,7 +1477,7 @@ function healthResponse(req: Request, ctx: ServerContext): Response {
       mode: "free",
       uptimeSeconds: Math.floor((Date.now() - ctx.startedAt) / 1000),
       upstream: ctx.cfg.upstream,
-      endpoints: ["/v1/models", "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/free-usage"],
+      endpoints: ["/v1/models", "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/usage"],
       freeQuota: freeQuotaPublic(ctx.freeQuota.snapshot()),
     }),
     { status: 200, headers },
@@ -1375,7 +1499,7 @@ function infoResponse(req: Request, ctx: ServerContext): Response {
         "/v1/chat/completions",
         "/v1/responses",
         "/v1/messages",
-        "/v1/free-usage",
+        "/v1/usage",
         "/health",
       ],
       baseUrl: `${publicBase(ctx.cfg)}/v1`,
@@ -1412,7 +1536,13 @@ const UPSTREAM_PATHS: Record<string, { api: ApiKind; path: string }> = {
   "/v1/messages": { api: "anthropic", path: "/anthropic/v1/messages" },
 };
 
-async function proxyRequest(req: Request, url: URL, ctx: ServerContext, requestId: string): Promise<Response> {
+async function proxyRequest(
+  req: Request,
+  url: URL,
+  ctx: ServerContext,
+  requestId: string,
+  rate: RateInfo,
+): Promise<Response> {
   const method = req.method.toUpperCase();
   const pathname = url.pathname;
   const target = UPSTREAM_PATHS[pathname];
@@ -1441,7 +1571,7 @@ async function proxyRequest(req: Request, url: URL, ctx: ServerContext, requestI
   const gate = ctx.freeQuota.begin(model.id);
   if (!gate.allowed) {
     log("warn", "Blocked free request by local quota", { requestId, model: model.id });
-    return freeQuotaBlockedResponse(req, ctx.cfg, gate.snapshot, requestId, target.api);
+    return freeQuotaBlockedResponse(req, ctx.cfg, gate.snapshot, requestId, target.api, rate);
   }
 
   const clientKey = clientKeyFromRequest(req) ?? "local";
@@ -1505,7 +1635,7 @@ async function proxyRequest(req: Request, url: URL, ctx: ServerContext, requestI
     Boolean(relayMeta.freeLimit),
     relayMeta.retryAfterSec,
   );
-  return attachFreeQuotaHeaders(relayed, snapshot);
+  return attachQuotaHeaders(relayed, snapshot, target.api, rate);
 }
 
 async function handleRequest(
@@ -1579,18 +1709,33 @@ async function handleRequest(
   }
   if (
     (req.method === "GET" || req.method === "HEAD") &&
-    (normalized === "/v1/free-usage" || normalized === "/v1/free-usage/")
+    (normalized === "/v1/usage" ||
+      normalized === "/v1/usage/" ||
+      normalized === "/v1/free-usage" ||
+      normalized === "/v1/free-usage/")
   ) {
     const snapshot = ctx.freeQuota.snapshot();
     const headers = baseHeaders(req, ctx.cfg);
     headers.set("content-type", "application/json; charset=utf-8");
     headers.set("cache-control", "no-store");
     for (const [name, value] of Object.entries(freeQuotaHeaders(snapshot))) headers.set(name, value);
+    if (rate.limit > 0) {
+      headers.set("x-ratelimit-limit-requests", String(rate.limit));
+      headers.set("x-ratelimit-remaining-requests", String(rate.remaining));
+      headers.set("x-ratelimit-reset-requests", formatOpenAIDuration(rate.resetAfterMs));
+    }
     return new Response(
       JSON.stringify({
-        object: "free_usage",
+        object: "usage",
         mode: "free",
-        ...freeQuotaPublic(snapshot),
+        daily: freeQuotaPublic(snapshot),
+        rateLimit: rate.limit > 0
+          ? {
+              requestsPerMinute: rate.limit,
+              remaining: rate.remaining,
+              resetInSec: Math.ceil(rate.resetAfterMs / 1000),
+            }
+          : null,
       }),
       { status: 200, headers },
     );
@@ -1602,15 +1747,6 @@ async function handleRequest(
     return infoResponse(req, ctx);
   }
 
-  if (normalized === "/v1/usage") {
-    throw new HttpError(
-      404,
-      "Usage accounting is not available in free mode. See GET /v1/free-usage for the local daily allowance.",
-      "invalid_request_error",
-      "not_found",
-    );
-  }
-
   const allowedMethods = new Set(["GET", "POST", "PUT", "PATCH", "DELETE"]);
   if (!allowedMethods.has(req.method)) {
     return jsonError(405, "Method not allowed.", "invalid_request_error", "method_not_allowed", null, {
@@ -1619,7 +1755,7 @@ async function handleRequest(
   }
 
   try {
-    const res = await proxyRequest(req, new URL(`${url.origin}${normalized}${url.search}`), ctx, requestId);
+    const res = await proxyRequest(req, new URL(`${url.origin}${normalized}${url.search}`), ctx, requestId, rate);
     log("info", "Request completed", {
       requestId,
       method: req.method,
